@@ -274,13 +274,24 @@ def create_app(cfg: AppConfig, session: RobotSession | None = None) -> FastAPI:
         from bosdyn.api.graph_nav import graph_nav_pb2, nav_pb2
         with s._lock:
             try:
-                resp = s.graph_nav.set_localization(
+                # Use the full-response variant so we can surface the proto
+                # status name (e.g. STATUS_FAILED when no fiducial is visible)
+                # back to the UI. The default set_localization() raises a
+                # typed error and discards the response.
+                resp = s.graph_nav.set_localization_full_response(
                     initial_guess_localization=nav_pb2.Localization(),
                     fiducial_init=graph_nav_pb2.SetLocalizationRequest.FIDUCIAL_INIT_NEAREST,
                 )
             except Exception as e:  # noqa: BLE001
-                raise HTTPException(502, f'set_localization failed: {e}') from e
-        return {'ok': True, 'waypoint_id': resp.waypoint_id}
+                LOG.exception('set_localization raised')
+                raise HTTPException(
+                    502, f'set_localization raised {type(e).__name__}: {e}') from e
+        status_name = graph_nav_pb2.SetLocalizationResponse.Status.Name(resp.status)
+        if resp.status != graph_nav_pb2.SetLocalizationResponse.STATUS_OK:
+            LOG.warning('localize failed: %s', status_name)
+            raise HTTPException(502, f'set_localization: {status_name}'
+                                     f' (robot must see a fiducial recorded in this graph)')
+        return {'ok': True, 'waypoint_id': resp.waypoint_id, 'status': status_name}
 
     def _run_nav_worker(s: RobotSession, destination_id: str) -> None:
         """Re-issue navigate_to until the robot arrives, fails, or is canceled."""
