@@ -19,11 +19,17 @@ let target = null;           // committed [x, y, z] odom, or null
 let draft = null;            // marker being dragged (not yet committed), or null
 let preview = null;          // {p, q, hover, final, problem, angle, draft}
 let goal = null;             // walk goal {x, y, yaw} in odom, or null
+let object = null;           // ghost object {center, size [fwd, left, up], yaw}, or null
 
 const scene = new Scene3D($('view3d'), {
   onPick: p => setDraft(p),
   onDraftMove: p => { draft = p; fillInputs(p); updatePreview(); },
   onGoal: g => { goal = g; updateGoal(); },
+  onObjectPick: p => {           // clicked the object's top in the scan
+    const size = objSize();
+    setObject({ center: [p[0], p[1], p[2] - size[2] / 2], size, yaw: st ? st.odom_T_body.yaw : 0 });
+  },
+  onObjectMove: c => { if (object) { object.center = c; updateObject(); } },
 });
 
 function setMsg(id, text, cls) {
@@ -143,6 +149,68 @@ function updatePreview() {
   updateButtons();
 }
 
+// --- ghost object -------------------------------------------------------------------
+
+function objSize() {
+  const cm = id => Math.min(100, Math.max(1, parseFloat($(id).value) || 1)) / 100;
+  return [cm('obj-d'), cm('obj-w'), cm('obj-h')];
+}
+
+function setObject(o) {
+  object = o;
+  scene.setObject(object);
+  setMsg('obj-msg', '');
+  updateObject();
+}
+
+function updateObject() {
+  const why = !object ? 'no object' : (st ? walkBlock() : 'no robot state');
+  $('btn-obj-pick').disabled = !!why;
+  $('btn-obj-pick').title = why || "Spot's own grasp, aimed at the box";
+  $('btn-obj-target').disabled = !object;
+  if (!object || !st) {
+    if (!object) $('obj-rel').textContent = 'no object — On scan or In front, then drag its arrows';
+    return;
+  }
+  const c = object.center, top = c[2] + object.size[2] / 2;
+  const r = odomToBodyRel([c[0], c[1], top], st.odom_T_body, st.ground_z_odom);
+  $('obj-rel').textContent = `fwd ${r.forward_m.toFixed(2)}  left ${r.left_m.toFixed(2)}  ` +
+    `top h ${r.height_m.toFixed(2)} m`;
+}
+
+$('btn-obj-scan').addEventListener('click', () => {
+  scene.armObjectPick(!scene.objectArmed);
+  setMsg('obj-msg', scene.objectArmed ? 'click the top of the object in the scan' : '');
+});
+$('btn-obj-front').addEventListener('click', () => {
+  if (!st) return;
+  const b = st.odom_T_body, size = objSize();
+  setObject({ center: [b.x + 0.8 * Math.cos(b.yaw), b.y + 0.8 * Math.sin(b.yaw),
+                       st.ground_z_odom + size[2] / 2], size, yaw: b.yaw });
+});
+$('btn-obj-clear').addEventListener('click', () => { scene.armObjectPick(false); setObject(null); });
+['obj-d', 'obj-w', 'obj-h'].forEach(id => $(id).addEventListener('change', () => {
+  if (!object) return;
+  const top = object.center[2] + object.size[2] / 2;      // keep the top where it is
+  object.size = objSize();
+  object.center = [object.center[0], object.center[1], top - object.size[2] / 2];
+  scene.setObject(object);
+  updateObject();
+}));
+$('btn-obj-pick').addEventListener('click', async () => {
+  if (!object) return;
+  const r = await api('POST', '/api/pick/box', { center: object.center, size: object.size,
+                                                 mode: gripMode() });
+  setMsg('obj-msg', r.ok ? 'picking… STOP / Space cancels' : r.detail, r.ok ? 'ok' : 'err');
+  pollState();
+});
+$('btn-obj-target').addEventListener('click', () => {
+  if (!object) return;
+  const c = object.center;
+  setTarget([c[0], c[1], c[2] + object.size[2] / 2]);
+  setMsg('act-msg', 'target = top of the object box', 'ok');
+});
+
 // --- walk goal ----------------------------------------------------------------------
 
 function goalProblem() {
@@ -209,7 +277,8 @@ function renderState() {
   $('ind-battery').textContent = st.battery_pct == null ? '–' : `${Math.round(st.battery_pct)}%`;
   $('ind-lease').textContent = st.lease_owner || '–';
   const m = st.motion || {};
-  let ms = m.state === 'running' ? `${m.name} running` : (m.name ? `${m.name} ${m.state}` : 'idle');
+  let ms = m.state === 'running' ? `${m.name} running${m.detail ? `: ${m.detail.replace(/_/g, ' ')}` : ''}`
+    : (m.name ? `${m.name} ${m.state}` : 'idle');
   if (m.state === 'failed' && m.result && m.result.reason) ms += `: ${m.result.reason}`;
   $('ind-motion').textContent = ms;
 
@@ -249,6 +318,44 @@ function updateButtons() {
   $('btn-take').disabled = !st;
 }
 
+// --- log window -----------------------------------------------------------------------
+
+const LOG_KEEP = 200;
+let logLast = 0;
+let logBusy = false;
+
+async function pullLog(last) {
+  if (logBusy || last <= logLast) return;
+  logBusy = true;
+  try {
+    const r = await api('GET', `/api/log?after=${logLast}`);
+    if (!r.ok) return;
+    const box = $('log-lines');
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+    for (const e of r.data.events) {
+      const row = document.createElement('div');
+      const t = document.createElement('span');
+      t.className = 't';
+      t.textContent = new Date(e.t * 1000).toLocaleTimeString([], { hour12: false });
+      const msg = document.createElement('span');
+      msg.className = e.level;
+      msg.textContent = e.text;
+      row.append(t, msg);
+      box.append(row);
+      logLast = Math.max(logLast, e.id);
+    }
+    while (box.childElementCount > LOG_KEEP) box.firstElementChild.remove();
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  } finally {
+    logBusy = false;
+  }
+}
+
+$('btn-log-toggle').addEventListener('click', () => {
+  const c = $('logbox').classList.toggle('collapsed');
+  $('btn-log-toggle').textContent = c ? '+' : '–';
+});
+
 // --- polling ------------------------------------------------------------------------
 
 let tasksPanel = null;
@@ -266,7 +373,9 @@ async function pollState() {
     renderState();
     if (target || draft) updatePreview(); else updateButtons();
     if (goal) updateGoal();
+    updateObject();
     if (tasksPanel) tasksPanel.onState();
+    if (st.log_last != null) pullLog(st.log_last);
   } else {
     $('banner-conn').hidden = false;
     $('banner-conn').textContent = `state: ${r.detail}`;
@@ -348,6 +457,19 @@ $('btn-open').addEventListener('click', () => act('/api/gripper', { open: true }
 $('btn-close').addEventListener('click', () => act('/api/gripper', { open: false }, 'gripper closed'));
 $('btn-stow').addEventListener('click', () => act('/api/arm/stow', undefined, 'stow started'));
 $('btn-ready').addEventListener('click', () => act('/api/arm/ready', undefined, 'ready started'));
+
+// Look down: hand camera aimed at the floor ahead; show it in pick mode.
+async function lookDown() {
+  const r = await act('/api/arm/look_down', undefined, 'looking down');
+  if (!r.ok) return;
+  $('cam-name').value = 'hand';
+  document.querySelector('input[name=cam-click][value=pick]').checked = true;
+  $('handcam').open = true;
+  camUI();
+  nextFrame();
+}
+$('btn-look-down').addEventListener('click', lookDown);
+$('btn-cam-look-down').addEventListener('click', lookDown);
 $('btn-power').addEventListener('click', () => act('/api/power_on', undefined, 'powering on'));
 $('btn-stand').addEventListener('click', () => act('/api/body/stand', { height: 0 }, 'standing'));
 $('btn-crouch').addEventListener('click', () => act('/api/body/stand', { height: -0.15 }, 'crouching'));
@@ -466,19 +588,54 @@ let camTimer = null;
 function nextFrame() {
   clearTimeout(camTimer);
   if (!$('handcam').open) return;
-  img.src = `/api/hand_image?t=${Date.now()}`;
+  img.src = `/api/camera/${$('cam-name').value}?t=${Date.now()}`;
 }
-img.addEventListener('load', () => { setMsg('handcam-msg', ''); camTimer = setTimeout(nextFrame, HANDCAM_MS); });
+let camErr = false;   // only an image error is cleared by the next good frame
+img.addEventListener('load', () => {
+  if (camErr) { setMsg('handcam-msg', ''); camErr = false; }
+  camTimer = setTimeout(nextFrame, HANDCAM_MS);
+});
 img.addEventListener('error', () => {
-  setMsg('handcam-msg', 'hand image failed', 'err');
+  camErr = true;
+  setMsg('handcam-msg', `${$('cam-name').value} image failed`, 'err');
   camTimer = setTimeout(nextFrame, HANDCAM_MS * 4);
 });
 $('handcam').addEventListener('toggle', nextFrame);
+// Gripper choice for picks (two synced selects: camera row and Object panel).
+const gripMode = () => { const v = document.querySelector('.grip-mode').value; return v === 'any' ? null : v; };
+document.querySelectorAll('.grip-mode').forEach(sel => sel.addEventListener('change', () => {
+  document.querySelectorAll('.grip-mode').forEach(o => { o.value = sel.value; });
+}));
+
+const camClick = () => document.querySelector('input[name=cam-click]:checked').value;
+function camUI() {
+  const cam = $('cam-name').value;
+  // Only the hand camera has matching depth for a 3D marker; body cameras can only pick.
+  if (cam !== 'hand') document.querySelector('input[name=cam-click][value=pick]').checked = true;
+  document.querySelector('input[name=cam-click][value=marker]').disabled = cam !== 'hand';
+  const pick = camClick() === 'pick';
+  $('handcam').classList.toggle('pick', pick);
+  $('cam-hint').textContent = pick ? '(click object = Spot grasps it)' : '(click image = place marker)';
+}
+$('cam-name').addEventListener('change', () => { camUI(); nextFrame(); });
+document.querySelectorAll('input[name=cam-click]').forEach(r => r.addEventListener('change', camUI));
+camUI();
+
 img.addEventListener('click', async e => {
   if (!img.naturalWidth) return;
   const rect = img.getBoundingClientRect();
   const u = (e.clientX - rect.left) / rect.width * img.naturalWidth;
   const v = (e.clientY - rect.top) / rect.height * img.naturalHeight;
+  if (camClick() === 'pick') {
+    const why = st ? walkBlock() : 'no robot state';
+    if (why) { setMsg('handcam-msg', `Pick disabled: ${why}`, 'err'); return; }
+    const camera = $('cam-name').value;
+    const r = await api('POST', '/api/pick/pixel', { camera, u, v, mode: gripMode() });
+    setMsg('handcam-msg', r.ok ? `picking at ${camera} (${u.toFixed(0)}, ${v.toFixed(0)})… STOP / Space cancels`
+      : r.detail, r.ok ? 'ok' : 'err');
+    pollState();
+    return;
+  }
   const r = await api('POST', '/api/target/from_pixel', { u, v });
   if (!r.ok) { setMsg('handcam-msg', r.detail, 'err'); return; }
   setMsg('handcam-msg', `marker from pixel (${u.toFixed(0)}, ${v.toFixed(0)})`, 'ok');

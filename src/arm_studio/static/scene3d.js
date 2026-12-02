@@ -51,8 +51,11 @@ function setPose(obj, x, y, z, q) {
 }
 
 export class Scene3D {
-  constructor(container, { onPick, onDraftMove, onGoal } = {}) {
+  constructor(container, { onPick, onDraftMove, onGoal, onObjectPick, onObjectMove } = {}) {
     this.container = container;
+    this.onObjectPick = onObjectPick;
+    this.onObjectMove = onObjectMove;
+    this.objectArmed = false;
     this.onPick = onPick;
     this.onDraftMove = onDraftMove;
     this.onGoal = onGoal;
@@ -92,6 +95,21 @@ export class Scene3D {
     });
     this.scene.add(this.drag);
 
+    // Ghost object box: its own move handle (the marker keeps the first one).
+    this.objDrag = new TransformControls(this.camera, this.renderer.domElement);
+    this.objDrag.setSpace('local');
+    this.objDrag.setTranslationSnap(DRAFT_SNAP_M);
+    this.objDrag.setSize(0.9);
+    this.objDrag.addEventListener('dragging-changed', e => {
+      this.controls.enabled = !e.value;
+      if (e.value) this._gizmoDragged = true;
+    });
+    this.objDrag.addEventListener('objectChange', () => {
+      const q = this.objGroup.position;
+      if (this.onObjectMove) this.onObjectMove([q.x, q.y, q.z]);
+    });
+    this.scene.add(this.objDrag);
+
     this._resizeObserver = new ResizeObserver(() => this._resize());
     this._resizeObserver.observe(container);
     this._resize();
@@ -101,7 +119,8 @@ export class Scene3D {
     const el = this.renderer.domElement;
     el.addEventListener('pointerdown', e => {
       this._down = [e.clientX, e.clientY];
-      this._gizmoDragged = this.drag.axis !== null;   // pressing a handle is never a pick
+      // Pressing a handle is never a pick.
+      this._gizmoDragged = this.drag.axis !== null || this.objDrag.axis !== null;
     });
     el.addEventListener('click', e => this._onClick(e));
     el.addEventListener('pointerdown', e => this._goalDown(e));
@@ -198,6 +217,16 @@ export class Scene3D {
     this.ghost.add(gbox, axis, jaw);
     this.ghost.visible = false;
     this.scene.add(this.ghost);
+
+    // Ghost object (to pick): unit box scaled to the object size, axes along the body.
+    this.objGroup = new THREE.Group();
+    this.objBox = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshBasicMaterial({ color: 0xf687b3, transparent: true, opacity: 0.35, depthWrite: false }));
+    this.objBox.add(new THREE.LineSegments(new THREE.EdgesGeometry(this.objBox.geometry),
+      new THREE.LineBasicMaterial({ color: 0xf687b3 })));
+    this.objGroup.add(this.objBox);
+    this.objGroup.visible = false;
+    this.scene.add(this.objGroup);
 
     // Walk goal: see-through body at the goal + heading arrow; walk range ring.
     this.goalGhost = new THREE.Group();
@@ -348,6 +377,27 @@ export class Scene3D {
     this.hoverLine.computeLineDistances();
   }
 
+  // --- ghost object ----------------------------------------------------------------
+  // Next cloud click places the object (its top at the clicked point) instead of the marker.
+  armObjectPick(on) {
+    this.objectArmed = on;
+    this.renderer.domElement.style.cursor = on ? 'crosshair' : '';
+  }
+
+  // o: {center: [x, y, z], size: [forward, left, up], yaw} or null.
+  setObject(o) {
+    if (!o) {
+      this.objDrag.detach();
+      this.objGroup.visible = false;
+      return;
+    }
+    if (!this.objDrag.dragging) this.objGroup.position.set(...o.center);
+    this.objGroup.rotation.set(0, 0, o.yaw);
+    this.objBox.scale.set(...o.size);
+    this.objGroup.visible = true;
+    if (this.objDrag.object !== this.objGroup) this.objDrag.attach(this.objGroup);
+  }
+
   // --- walk goal (press on the floor = position, drag = heading) -----------------
   armGoal(on) {
     this.goalArmed = on;
@@ -422,7 +472,7 @@ export class Scene3D {
   _onClick(e) {
     if (this._gizmoDragged) return;
     if (this._down && Math.hypot(e.clientX - this._down[0], e.clientY - this._down[1]) > DRAG_PX) return;
-    if (!this.points || !this.onPick) return;
+    if (!this.points || (!this.onPick && !this.objectArmed)) return;
     const rect = this.renderer.domElement.getBoundingClientRect();
     const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1,
                                   -(((e.clientY - rect.top) / rect.height) * 2 - 1));
@@ -430,6 +480,12 @@ export class Scene3D {
     const hit = this.raycaster.intersectObject(this.points)[0];   // sorted: nearest to camera first
     if (!hit) return;
     const a = this.points.geometry.attributes.position.array, i = hit.index * 3;
-    this.onPick([a[i], a[i + 1], a[i + 2]]);
+    const p = [a[i], a[i + 1], a[i + 2]];
+    if (this.objectArmed) {
+      this.armObjectPick(false);
+      if (this.onObjectPick) this.onObjectPick(p);
+      return;
+    }
+    this.onPick(p);
   }
 }

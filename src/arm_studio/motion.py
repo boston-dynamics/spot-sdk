@@ -23,7 +23,8 @@ class Stopped(RuntimeError):
 class MotionRunner:
     """One motion at a time, async (worker thread) or sync; shared STOP flag."""
 
-    def __init__(self):
+    def __init__(self, log=None):
+        self._log = log or (lambda level, text: None)   # (level, text), e.g. EventLog.add
         self._lock = threading.Lock()
         self._done = threading.Event()
         self._done.set()
@@ -50,18 +51,26 @@ class MotionRunner:
             self.stop_event.clear()
             self._done.clear()
             self.status = {'name': name, 'state': 'running', 'result': None}
+        self._log('info', f'{name}: started')
 
     def _run(self, name, fn):
         exc = None
         try:
             result = fn(self.stop_event)
-            failed = isinstance(result, dict) and result.get('ok') is False
+            failed = result is False or (isinstance(result, dict) and result.get('ok') is False)
             state = 'stopped' if self.stop_event.is_set() else ('failed' if failed else 'done')
         except Exception as e:  # noqa: BLE001
             LOG.exception('motion %s failed', name)
             exc, result, state = e, {'ok': False, 'reason': f'{type(e).__name__}: {e}'}, 'failed'
         with self._lock:
             self.status = {'name': name, 'state': state, 'result': result}
+        reason = result.get('reason') if isinstance(result, dict) else None
+        if state == 'done':
+            self._log('ok', f'{name}: done')
+        elif state == 'stopped':
+            self._log('warn', f'{name}: stopped')
+        else:
+            self._log('error', f'{name}: failed' + (f' — {reason}' if reason else ''))
         self._done.set()
         return exc
 
@@ -75,6 +84,15 @@ class MotionRunner:
         exc = self._run(name, fn)
         if exc is not None:
             raise exc
+
+    def set_detail(self, text: str) -> None:
+        """Live progress of the running motion (e.g. the grasp stage), shown in the UI."""
+        with self._lock:
+            if self.status['state'] != 'running' or self.status.get('detail') == text:
+                return
+            self.status = {**self.status, 'detail': text}
+            name = self.status['name']
+        self._log('info', f"{name}: {text.replace('_', ' ')}")
 
     def wait(self, timeout=None) -> bool:
         return self._done.wait(timeout)

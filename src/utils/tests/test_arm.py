@@ -109,3 +109,15 @@ def test_jog_target_ground_clamp():
     hand = SE3Pose(0.7, 0, -0.45, Quat())  # ground at -0.5 -> 0.05 above
     t = arm.jog_target(hand, -0.5, 0, 0, -0.05, 0)
     assert t.z == pytest.approx(-0.47)
+
+
+def test_look_down_pose():
+    import math as m
+    body = SE3Pose(1.0, 2.0, 0.5, Quat.from_yaw(m.pi / 2))
+    p = arm.look_down_pose(body)
+    # 0.75 m ahead of a body facing +y, 0.25 m above the body origin.
+    assert (p.x, p.y, p.z) == pytest.approx((1.0, 2.75, 0.75))
+    axis = arm.gripper_axis(p.rot)              # camera looks along the hand x axis
+    assert axis[2] == pytest.approx(-m.sin(m.radians(arm.LOOK_DOWN_PITCH_DEG)))
+    assert axis[1] > 0                            # still facing forward (+y)
+    assert arm.reach_problem([p.x, p.y, p.z], body, 0.0) is None

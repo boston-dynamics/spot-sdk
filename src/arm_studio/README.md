@@ -69,6 +69,34 @@ of the current pose) never need a lease.
 
 Jog buttons nudge the hand by 1, 2 or 5 cm (angle 5 degrees per step).
 
+## Picking an object
+
+Spot's own grasp service does the pick: it plans the grasp, walks closer if it
+needs to, closes the gripper, and the arm goes to carry. "gripper: any" (the
+default) lets Spot choose; top-down / sideways constrain it (about 10 degrees),
+which can leave Spot with no grasp. The status line shows the live grasp stage;
+Spot gives up after 15 s of searching (aim at the object, get closer, or use
+"any"), and a failed or timed-out grasp is cancelled on the robot.
+Two ways to point at the object:
+
+- **Look down** (Body / arm panel, or next to the camera picker): the hand goes
+  high in front of the body (0.75 m ahead, 0.25 m above the body origin) with
+  its camera pitched 60 degrees down at the floor ahead, like the tablet's pick
+  view, and the hand camera opens in "click = pick". Then click the object.
+- **Camera click.** Open "Cameras", choose hand, front-left or front-right (the
+  front cameras are shown upright), set "click = pick", click the object. Body
+  cameras can only pick; "click = marker" needs the hand camera's depth.
+- **Ghost object.** In the Object panel, "On scan" then click the top of the
+  object in the scan (or "In front" for one on the floor 0.8 m ahead). Set its
+  size in cm (the top stays put), drag its arrows to fit the scan, then Pick.
+  Spot aims along a ray through the box: straight down for top-down, horizontally
+  from the arm side for sideways. "Use as target" instead sets the Move target
+  to the box top, for the manual route (Move, Contact, Close).
+
+Pick needs Control, motors on, and standing; STOP / Space cancels. The status
+line shows `pick done` / `failed` with Spot's reason (for example
+`grasp_planning_no_solution`), and Live "holding" shows the result.
+
 ## Walking (no GraphNav)
 
 "Walk goal" (bottom left of the 3D view), then press on the floor where the robot

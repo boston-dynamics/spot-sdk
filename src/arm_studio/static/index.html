@@ -67,12 +67,32 @@
         <button id="btn-goal-cancel" hidden>Cancel</button>
         <span id="goal-info" class="msg"></span>
       </div>
+      <div id="logbox">
+        <div class="log-head">Log <span class="muted">what the robot and app are doing</span>
+          <button id="btn-log-toggle" class="small" title="Collapse / expand">–</button></div>
+        <div id="log-lines"></div>
+      </div>
       <div id="view-hint" class="muted">click the cloud = place marker · drag arrows = move marker · drag elsewhere = orbit</div>
     </div>
     <details id="handcam">
-      <summary>Hand camera <span class="muted">(click image = place marker)</span></summary>
+      <summary>Cameras <span id="cam-hint" class="muted">(click image = place marker)</span></summary>
       <div class="handcam-body">
-        <img id="handcam-img" alt="hand camera">
+        <div class="row cam-row">
+          <select id="cam-name">
+            <option value="hand">hand</option>
+            <option value="frontleft">front-left</option>
+            <option value="frontright">front-right</option>
+          </select>
+          <button id="btn-cam-look-down" class="arm small" title="Hand camera looks down at the floor ahead, ready to click = pick">Look down</button>
+          <label class="inline"><input type="radio" name="cam-click" value="marker" checked> click = marker</label>
+          <label class="inline"><input type="radio" name="cam-click" value="pick"> click = pick</label>
+          <select class="grip-mode" title="Gripper orientation for Spot's grasp">
+            <option value="any" selected>gripper: any</option>
+            <option value="top_down">gripper: top-down</option>
+            <option value="sideways">gripper: sideways</option>
+          </select>
+        </div>
+        <img id="handcam-img" alt="camera">
         <div id="handcam-msg" class="msg"></div>
       </div>
     </details>
@@ -131,6 +151,28 @@
     </section>
 
     <section>
+      <h2>Object <button id="btn-obj-scan" class="small" title="Then click the top of the object in the scan">On scan</button>
+        <button id="btn-obj-front" class="small" title="On the floor, 0.8 m in front of the robot">In front</button>
+        <button id="btn-obj-clear" class="small">Clear</button></h2>
+      <div class="row">
+        <label>depth cm <input type="number" id="obj-d" value="8" step="1" min="1" max="100"></label>
+        <label>width cm <input type="number" id="obj-w" value="8" step="1" min="1" max="100"></label>
+        <label>height cm <input type="number" id="obj-h" value="10" step="1" min="1" max="100"></label>
+      </div>
+      <div id="obj-rel" class="muted mono">no object — On scan or In front, then drag its arrows</div>
+      <div class="row buttons">
+        <button id="btn-obj-pick" class="primary" title="Spot's own grasp, aimed at the box">Pick</button>
+        <select class="grip-mode" title="Gripper orientation for Spot's grasp">
+            <option value="any" selected>gripper: any</option>
+            <option value="top_down">gripper: top-down</option>
+            <option value="sideways">gripper: sideways</option>
+          </select>
+        <button id="btn-obj-target" title="Set the Move target to the top of the box">Use as target</button>
+      </div>
+      <div id="obj-msg" class="msg"></div>
+    </section>
+
+    <section>
       <h2>Jog <span class="muted">(W/S A/D R/F Q/E)</span></h2>
       <div class="jog">
         <button class="arm jogb" data-jog="dx:1" title="W">+x fwd</button>
@@ -161,6 +203,7 @@
         <button id="btn-sit" class="body">Sit</button>
         <button id="btn-stow" class="arm">Stow</button>
         <button id="btn-ready" class="arm">Ready</button>
+        <button id="btn-look-down" class="arm" title="Hand high in front, camera looking down at the floor ahead (like the tablet's pick view)">Look down</button>
       </div>
       <div id="arm-why" class="msg"></div>
     </section>

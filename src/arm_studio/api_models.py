@@ -49,6 +49,22 @@ class WalkReq(BaseModel):
     yaw: float        # goal heading in odom (rad)
 
 
+GraspMode = Optional[Literal['top_down', 'sideways']]   # None: let Spot choose
+
+
+class PickPixelReq(BaseModel):
+    camera: Literal['hand', 'frontleft', 'frontright']
+    u: float
+    v: float
+    mode: GraspMode = None
+
+
+class PickBoxReq(BaseModel):
+    center: list[float] = Field(min_length=3, max_length=3)   # odom
+    size: list[float] = Field(min_length=3, max_length=3)     # forward, left, up extent (m)
+    mode: GraspMode = None
+
+
 class PixelReq(BaseModel):
     u: float
     v: float

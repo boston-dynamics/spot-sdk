@@ -35,6 +35,11 @@ CROUCH_BELOW_M = 0.3             # targets lower than this -> crouch
 CROUCH_BODY_HEIGHT_M = -0.15
 STAND_SETTLE_S = 1.5             # wait after the stand/crouch before reading the pose
 
+# "Look down" (like the tablet's pick view): hand high in front of the body, hand camera
+# pitched down at the floor ~1.2 m ahead of the body centre. Body-relative (flat_body).
+LOOK_DOWN_HAND_M = (0.75, 0.0, 0.25)
+LOOK_DOWN_PITCH_DEG = 60.0
+
 JOG_MAX_M = 0.05
 JOG_MAX_DEG = 10.0
 
@@ -362,3 +367,10 @@ def set_gripper(robot, open_: bool) -> None:
     cmd = (RobotCommandBuilder.claw_gripper_open_command() if open_
            else RobotCommandBuilder.claw_gripper_close_command())
     cmd_client.robot_command(cmd)
+
+
+def look_down_pose(odom_T_flat_body: SE3Pose) -> SE3Pose:
+    """Hand pose in odom for the look-down view (see LOOK_DOWN_*)."""
+    half = math.radians(LOOK_DOWN_PITCH_DEG) / 2
+    fb_T_hand = SE3Pose(*LOOK_DOWN_HAND_M, Quat(w=math.cos(half), x=0.0, y=math.sin(half), z=0.0))
+    return odom_T_flat_body * fb_T_hand

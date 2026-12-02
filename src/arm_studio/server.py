@@ -20,19 +20,23 @@ from typing import Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from arm_studio import scan, tasks
+from arm_studio.events import EventLog
 from arm_studio.api_models import (CaptureReq, ConstraintIn, ContactReq, GripperReq, JogReq,
-                                   MoveReq, PixelReq, StandReq, TakeReq, WalkReq)
+                                   MoveReq, PickBoxReq, PickPixelReq, PixelReq, StandReq,
+                                   TakeReq, WalkReq)
 from arm_studio.motion import Busy, MotionRunner, Stopped
-from utils import arm, walk
+from utils import arm, grasp, walk
 from utils.live_session import ControlError
 
 LOG = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / 'static'
+CAMERA_NAMES = ('hand', 'frontleft', 'frontright')   # robot_io.CAMERAS keys
 TOKEN_HEADER = 'X-Control-Token'
 OVERSHOOT_M = 0.05          # place: contact travel = clearance + overshoot
 RETRACT_M = 0.15
@@ -99,8 +103,23 @@ def body_height_from_state(st) -> tuple[float, bool]:
 def create_app(session, robot, tasks_path: str) -> FastAPI:
     """`session`: utils.live_session.LiveSession; `robot`: RobotIO or FakeRobotIO."""
     app = FastAPI(title='arm_studio')
-    motion = MotionRunner()
+    events = EventLog()
+    app.state.events = events
+    motion = MotionRunner(log=events.add)
     app.state.motion = motion
+
+    @app.exception_handler(HTTPException)
+    async def log_refusals(request: Request, exc: HTTPException):
+        # Every refused or failed action shows up in the Log window with its reason
+        # (reads are not logged: a failing state poll would flood it).
+        if request.method != 'GET':
+            name = request.url.path.removeprefix('/api/')
+            events.add('error' if exc.status_code >= 500 else 'warn', f'{name}: {exc.detail}')
+        return await http_exception_handler(request, exc)
+
+    @app.get('/api/log')
+    def get_log(after: int = 0):
+        return {'events': events.since(after), 'last': events.last_id}
     app.state.session = session
     app.state.force_baseline = (0.0, 0.0, 0.0)
     tasks_lock = threading.Lock()
@@ -199,6 +218,7 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             'force': {'x': f[0], 'y': f[1], 'z': f[2],
                       'delta': math.sqrt(sum((f[i] - b[i]) ** 2 for i in range(3)))},
             'motion': dict(motion.status),
+            'log_last': events.last_id,
         }
 
     @app.get('/api/scan')
@@ -223,6 +243,16 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             raise HTTPException(502, f'hand image failed: {type(e).__name__}: {e}') from e
         return Response(data, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
 
+    @app.get('/api/camera/{name}')
+    def get_camera(name: str):
+        if name not in CAMERA_NAMES:
+            raise HTTPException(404, f'unknown camera {name!r}; expected {sorted(CAMERA_NAMES)}')
+        try:
+            data = robot.camera_image(name)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'{name} image failed: {type(e).__name__}: {e}') from e
+        return Response(data, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
     @app.post('/api/target/from_pixel')
     def post_from_pixel(req: PixelReq):
         try:
@@ -238,7 +268,10 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
     @app.post('/api/control/take')
     def post_take(req: TakeReq):
         try:
-            return {'token': session.take_control(own_estop=req.own_estop, force=req.force)}
+            token = session.take_control(own_estop=req.own_estop, force=req.force)
+            events.add('info', 'control taken' + (' (this app is the e-stop)' if req.own_estop else '')
+                       + (' from another tab' if req.force else ''))
+            return {'token': token}
         except ControlError as e:
             raise HTTPException(409, str(e)) from e
         except Exception as e:  # noqa: BLE001
@@ -261,11 +294,13 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             session.release(request.headers.get(TOKEN_HEADER))
         except ControlError as e:
             raise HTTPException(409, str(e)) from e
+        events.add('info', 'control released (lease returned)')
         return {'ok': True}
 
     @app.post('/api/stop')
     def post_stop():
         motion.request_stop()
+        events.add('warn', 'STOP pressed')
         if session.mode != 'control':
             # No lease: a robot_command would fail. The tablet holds the lease and the stop.
             return {'ok': True, 'note': 'not in control — use the tablet to stop'}
@@ -284,6 +319,7 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             elif session.own_estop:
                 motion.request_stop()   # the cut ends any motion; don't let it continue
             session.estop_action(action)
+            events.add('warn' if action != 'allow' else 'info', f'e-stop: {action}')
         except ControlError as e:
             raise HTTPException(409, str(e)) from e
         except Exception as e:  # noqa: BLE001
@@ -340,29 +376,77 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         _, _, seq = _arm_ready(request)
         return _sync('gripper', lambda stop: robot.set_gripper(req.open), seq)
 
+    def _stow_block(st) -> Optional[str]:
+        """Spot refuses to stow while holding an object it has not been told is stowable."""
+        if st.get('holding') and st.get('carry_state') != 'carriable_and_stowable':
+            return ("Spot won't stow while holding an object — Open the gripper first "
+                    '(hold the object if it is real)')
+        return None
+
+    def _arrived(ok, what):
+        return {'ok': bool(ok), 'reason': None if ok else f'arm did not reach the {what} pose'}
+
     @app.post('/api/arm/stow')
     def post_stow(request: Request):
+        st, bh, seq = _arm_ready(request)
+        why = _stow_block(st)
+        if why:
+            raise HTTPException(409, why)
+        return _start('stow', lambda stop: _arrived(robot.stow(body_height=bh), 'stowed'), seq)
+
+    @app.post('/api/arm/look_down')
+    def post_look_down(request: Request):
         _, bh, seq = _arm_ready(request)
-        return _start('stow', lambda stop: robot.stow(body_height=bh), seq)
+
+        return _start('look_down', lambda stop: _arrived(robot.look_down(body_height=bh),
+                                                          'look-down'), seq)
 
     @app.post('/api/arm/ready')
     def post_ready(request: Request):
         _, bh, seq = _arm_ready(request)
-        return _start('ready', lambda stop: robot.ready(body_height=bh), seq)
+        return _start('ready', lambda stop: _arrived(robot.ready(body_height=bh), 'ready'), seq)
 
     @app.post('/api/body/stand')
     def post_stand(req: StandReq, request: Request):
         seq = _gate(request)
         return _start('stand', lambda stop: robot.stand(req.height), seq)
 
-    @app.post('/api/body/walk')
-    def post_walk(req: WalkReq, request: Request):
+    def _body_ready(request: Request) -> tuple[dict, int]:
+        """Gate a walk / pick: control, idle, motors on, standing."""
         seq = _gate(request)
         st = _state()
         if not st['powered_on']:
             raise HTTPException(409, 'motors are off — Power on first')
         if body_height_from_state(st)[1]:
             raise HTTPException(409, 'robot is sitting — stand first')
+        return st, seq
+
+    @app.post('/api/pick/pixel')
+    def post_pick_pixel(req: PickPixelReq, request: Request):
+        _, seq = _body_ready(request)
+        return _start('pick', lambda stop: robot.pick_in_image(
+            req.camera, req.u, req.v, req.mode, stop_event=stop,
+            on_state=motion.set_detail), seq)
+
+    @app.post('/api/pick/box')
+    def post_pick_box(req: PickBoxReq, request: Request):
+        if not all(0.01 <= s <= 1.0 for s in req.size):
+            raise HTTPException(422, 'object size must be 1 cm .. 1 m on each side')
+        st, seq = _body_ready(request)
+        center = np.asarray(req.center, float)
+        if center[2] - req.size[2] / 2 < st['ground_z_odom'] - 0.05:
+            raise HTTPException(422, 'object box is below the ground')
+        if walk.walk_problem(center[0], center[1], st['odom_T_body']):
+            raise HTTPException(422, f'object is more than {walk.MAX_WALK_M:.0f} m away')
+        shoulder = arm.shoulder_odom(st['odom_T_body'])
+        # Gripper "any": aim straight down through the box (sees the top, like a click).
+        start, end = grasp.ray_for_box(center, req.size, req.mode or 'top_down', shoulder[:2])
+        return _start('pick', lambda stop: robot.pick_ray(start, end, req.mode, stop_event=stop,
+                                                          on_state=motion.set_detail), seq)
+
+    @app.post('/api/body/walk')
+    def post_walk(req: WalkReq, request: Request):
+        st, seq = _body_ready(request)
         problem = walk.walk_problem(req.x, req.y, st['odom_T_body'])
         if problem:
             raise HTTPException(422, problem)
@@ -375,6 +459,8 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         st = _state()
         bh, sitting = body_height_from_state(st)
         stow_first = not sitting and not st.get('arm_stowed', True)
+        if stow_first and _stow_block(st):
+            raise HTTPException(409, f'cannot sit with the arm out: {_stow_block(st)}')
 
         def run(stop):
             # Sitting with the arm out can put the hand into the ground: stow first.

@@ -14,14 +14,40 @@ from bosdyn.client.robot_command import (RobotCommandBuilder, RobotCommandClient
 from bosdyn.client.robot_state import RobotStateClient
 
 from arm_studio import scan
-from utils import arm, walk
+from utils import arm, grasp, walk
 
 HAND_COLOR = 'hand_color_image'
+
+# Cameras offered in the UI: name -> (image source, rotate 90 deg clockwise for display).
+# The front body cameras are mounted on their side; rotating makes them upright.
+CAMERAS = {
+    'hand': (HAND_COLOR, False),
+    'frontleft': ('frontleft_fisheye_image', True),
+    'frontright': ('frontright_fisheye_image', True),
+}
+
+
+def unrotate_pixel(u, v, raw_rows, rotated: bool):
+    """Displayed pixel -> raw image pixel (undo a 90 deg clockwise display rotation)."""
+    if not rotated:
+        return u, v
+    return v, raw_rows - 1 - u
+
+
+def _decode(r):
+    import cv2  # lazy, as in utils.utils
+    import numpy as np
+    data = np.frombuffer(r.shot.image.data, np.uint8)
+    if r.shot.image.format == image_pb2.Image.FORMAT_RAW:
+        rows, cols = r.shot.image.rows, r.shot.image.cols
+        return data.reshape(rows, cols, -1) if data.size != rows * cols else data.reshape(rows, cols)
+    return cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
 
 
 class RobotIO:
     def __init__(self, robot):
         self.robot = robot
+        self._shots = {}          # camera name -> last ImageResponse shown in the UI
         self.cmd = robot.ensure_client(RobotCommandClient.default_service_name)
         self.state_client = robot.ensure_client(RobotStateClient.default_service_name)
         self.image = robot.ensure_client(ImageClient.default_service_name)
@@ -50,6 +76,9 @@ class RobotIO:
                 0.0, 0.0, arm.ground_z_in_flat_body(rs))[2],
             'gripper_open_pct': m.gripper_open_percentage,
             'holding': m.is_gripper_holding_item,
+            # 'not_carriable' | 'carriable' | 'carriable_and_stowable' | 'unknown'
+            'carry_state': robot_state_pb2.ManipulatorState.CarryState.Name(m.carry_state)
+            .removeprefix('CARRY_STATE_').lower(),
             # Unknown counts as not stowed: an extra stow before sitting is harmless.
             'arm_stowed': m.stow_state == robot_state_pb2.ManipulatorState.STOWSTATE_STOWED,
             'force': (f.x, f.y, f.z),
@@ -68,15 +97,22 @@ class RobotIO:
         return scan.grab_scan(self.robot, sources, st['odom_T_body'], st['ground_z_odom'])
 
     def hand_image(self) -> bytes:
-        r = self.image.get_image([build_image_request(HAND_COLOR, quality_percent=75)])[0]
-        if r.shot.image.format == image_pb2.Image.FORMAT_JPEG:
+        return self.camera_image('hand')
+
+    def camera_image(self, name) -> bytes:
+        """JPEG for the UI (upright); remembers the shot so a click can be grasped."""
+        source, rotate = CAMERAS[name]
+        r = self.image.get_image([build_image_request(source, quality_percent=75)])[0]
+        self._shots[name] = r
+        if r.shot.image.format == image_pb2.Image.FORMAT_JPEG and not rotate:
             return r.shot.image.data
-        import cv2  # lazy, as in utils.utils
-        import numpy as np
-        img = cv2.imdecode(np.frombuffer(r.shot.image.data, np.uint8), cv2.IMREAD_COLOR)
+        import cv2
+        img = _decode(r)
+        if rotate:
+            img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
         ok, buf = cv2.imencode('.jpg', img)
         if not ok:
-            raise RuntimeError('could not encode hand image')
+            raise RuntimeError(f'could not encode {name} image')
         return buf.tobytes()
 
     def point_from_pixel(self, u, v):
@@ -110,6 +146,10 @@ class RobotIO:
             body_height=body_height))
         return bool(block_until_arm_arrives(self.cmd, self.cmd.robot_command(cmd), timeout_sec=6))
 
+    def look_down(self, *, body_height) -> bool:
+        pose = arm.look_down_pose(self.state()['odom_T_flat_body'])
+        return arm.move_hand(self.robot, pose, body_height=body_height, seconds=2.0)
+
     def stow(self, *, body_height) -> bool:
         return self._arm_named(RobotCommandBuilder.arm_stow_command, body_height)
 
@@ -118,6 +158,18 @@ class RobotIO:
 
     def stand(self, height) -> None:
         self.cmd.robot_command(RobotCommandBuilder.synchro_stand_command(body_height=height))
+
+    def pick_in_image(self, camera, u, v, mode, *, stop_event=None, on_state=None) -> dict:
+        r = self._shots.get(camera)
+        if r is None:
+            raise ValueError(f'no {camera} image shown yet')
+        ru, rv = unrotate_pixel(u, v, r.shot.image.rows, CAMERAS[camera][1])
+        return grasp.pick_in_image(self.robot, r, ru, rv, mode, stop_event=stop_event,
+                                   on_state=on_state)
+
+    def pick_ray(self, start, end, mode, *, stop_event=None, on_state=None) -> dict:
+        return grasp.pick_ray(self.robot, start, end, mode, stop_event=stop_event,
+                              on_state=on_state)
 
     def walk_to(self, x, y, yaw, *, stop_event=None) -> dict:
         return walk.walk_to(self.robot, x, y, yaw, self.state()['odom_T_body'],

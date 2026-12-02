@@ -609,3 +609,203 @@ def test_stop_during_walk(env):
     wait(app)
     assert 'stop' in names(robot)
     assert client.get('/api/state').json()['odom_T_body']['x'] == pytest.approx(0.0)
+
+
+# --- pick -----------------------------------------------------------------------------
+
+BOX = {'center': [0.9, 0.0, 0.79], 'size': [0.08, 0.08, 0.1], 'mode': 'top_down'}
+
+
+def test_camera_images(env):
+    client, _, _, _ = env
+    for name in ('hand', 'frontleft', 'frontright'):
+        r = client.get(f'/api/camera/{name}')
+        assert r.status_code == 200 and r.headers['content-type'] == 'image/jpeg'
+    assert client.get('/api/camera/back').status_code == 404
+
+
+def test_pick_needs_control_power_standing(env):
+    client, _, robot, _ = env
+    body = {'camera': 'hand', 'u': 10, 'v': 20}
+    assert client.post('/api/pick/pixel', json=body).status_code == 409
+    hdr = take(client)
+    r = client.post('/api/pick/pixel', json=body, headers=hdr)
+    assert r.status_code == 409 and 'Power on' in r.json()['detail']
+    robot.powered_on = True
+    robot.sit()
+    r = client.post('/api/pick/box', json=BOX, headers=hdr)
+    assert r.status_code == 409 and 'sitting' in r.json()['detail']
+    assert not {'pick_in_image', 'pick_ray'} & set(names(robot))
+
+
+def test_pick_pixel_passes_camera_and_mode(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    r = client.post('/api/pick/pixel', json={'camera': 'frontleft', 'u': 100, 'v': 200,
+                                             'mode': 'top_down'}, headers=hdr)
+    assert r.status_code == 200, r.text
+    wait(app)
+    call = dict(robot.calls)['pick_in_image']
+    assert (call['camera'], call['u'], call['v'], call['mode']) == ('frontleft', 100, 200, 'top_down')
+    st = client.get('/api/state').json()
+    assert st['holding'] and st['motion']['state'] == 'done'
+
+
+def test_pick_box_sends_ray_through_box(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    assert client.post('/api/pick/box', json=BOX, headers=hdr).status_code == 200
+    wait(app)
+    call = dict(robot.calls)['pick_ray']
+    assert call['start'][:2] == pytest.approx([0.9, 0.0])
+    assert call['start'][2] > 0.84 and call['end'][2] == pytest.approx(0.74)
+    # Sideways: horizontal ray from the arm-base side, through the box centre.
+    side = dict(BOX, mode='sideways')
+    robot.calls.clear()
+    assert client.post('/api/pick/box', json=side, headers=hdr).status_code == 200
+    wait(app)
+    call = dict(robot.calls)['pick_ray']
+    assert call['start'][2] == call['end'][2] == pytest.approx(0.79)
+    assert call['start'][0] < 0.9 < call['end'][0]
+
+
+def test_pick_box_any_gripper_aims_down_and_reports_stage(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    assert client.post('/api/pick/box', json=dict(BOX, mode=None), headers=hdr).status_code == 200
+    wait(app)
+    call = dict(robot.calls)['pick_ray']
+    assert call['mode'] is None
+    assert call['start'][:2] == pytest.approx(call['end'][:2])     # vertical ray
+    robot.gate = threading.Event()
+    robot.entered.clear()
+    client.post('/api/pick/pixel', json={'camera': 'hand', 'u': 1, 'v': 2}, headers=hdr)
+    assert robot.entered.wait(2.0)
+    assert client.get('/api/state').json()['motion']['detail'] == 'searching_for_grasp'
+    robot.release_gate()
+    wait(app)
+
+
+def test_pick_box_validation(env):
+    client, _, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    bad = [dict(BOX, size=[0.0, 0.1, 0.1]), dict(BOX, center=[0.9, 0.0, -0.3]),
+           dict(BOX, center=[5.0, 0.0, 0.79])]
+    for b in bad:
+        assert client.post('/api/pick/box', json=b, headers=hdr).status_code == 422, b
+    assert 'pick_ray' not in names(robot)
+
+
+def test_failed_pick_reports_reason(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    robot.pick_result = {'ok': False, 'reason': 'grasp failed: grasp_planning_no_solution',
+                         'state': 'grasp_planning_no_solution'}
+    client.post('/api/pick/box', json=BOX, headers=hdr)
+    wait(app)
+    m = client.get('/api/state').json()['motion']
+    assert m['state'] == 'failed' and 'no_solution' in m['result']['reason']
+    assert not client.get('/api/state').json()['holding']
+
+
+def test_stop_during_pick(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    robot.gate = threading.Event()
+    assert client.post('/api/pick/box', json=BOX, headers=hdr).status_code == 200
+    assert robot.entered.wait(2.0)
+    client.post('/api/stop', headers=hdr)
+    robot.release_gate()
+    wait(app)
+    assert client.get('/api/state').json()['motion']['state'] == 'stopped'
+    assert 'stop' in names(robot)
+
+
+def test_unrotate_pixel():
+    from arm_studio.robot_io import unrotate_pixel
+    assert unrotate_pixel(10, 20, 480, False) == (10, 20)
+    # 640x480 raw rotated clockwise -> 480 wide, 640 tall. Displayed top-left (0, 0)
+    # is raw bottom-left (0, 479); displayed top-right (479, 0) is raw top-left.
+    assert unrotate_pixel(0, 0, 480, True) == (0, 479)
+    assert unrotate_pixel(479, 0, 480, True) == (0, 0)
+    assert unrotate_pixel(0, 639, 480, True) == (639, 479)
+
+
+def test_look_down(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    assert client.post('/api/arm/look_down').status_code == 409          # no control
+    r = client.post('/api/arm/look_down', headers=hdr)
+    assert r.status_code == 200, r.text
+    wait(app)
+    st = client.get('/api/state').json()
+    assert st['motion']['name'] == 'look_down' and st['motion']['state'] == 'done'
+    assert st['hand']['height_m'] == pytest.approx(0.515 + 0.25)
+    assert 'look_down' in names(robot)
+
+
+# --- event log, stow refusals ------------------------------------------------------------
+
+def log_texts(client, after=0):
+    return [e['text'] for e in client.get(f'/api/log?after={after}').json()['events']]
+
+
+def test_log_records_motion_and_refusals(env):
+    client, app, robot, _ = env
+    assert client.post('/api/arm/stow').status_code == 409                # no control
+    hdr = take(client)
+    client.post('/api/arm/look_down', headers=hdr)
+    wait(app)
+    texts = log_texts(client)
+    assert any(t.startswith('arm/stow:') and 'not in control' in t for t in texts)
+    assert 'control taken' in texts
+    assert 'look_down: started' in texts and 'look_down: done' in texts
+    last = client.get('/api/state').json()['log_last']
+    client.post('/api/stop', headers=hdr)
+    assert log_texts(client, after=last) == ['STOP pressed']
+
+
+def test_stow_refused_while_holding_not_stowable(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.holding, robot.carry_state = True, 'not_carriable'
+    r = client.post('/api/arm/stow', headers=hdr)
+    assert r.status_code == 409 and 'Open the gripper' in r.json()['detail']
+    robot.stowed = False
+    r = client.post('/api/body/sit', headers=hdr)
+    assert r.status_code == 409 and 'Open the gripper' in r.json()['detail']
+    assert 'stow' not in names(robot) and 'sit' not in names(robot)
+    # Open clears "holding"; then stow works.
+    assert client.post('/api/gripper', json={'open': True}, headers=hdr).status_code == 200
+    assert client.post('/api/arm/stow', headers=hdr).status_code == 200
+    wait(app)
+    assert client.get('/api/state').json()['motion']['state'] == 'done'
+
+
+def test_stow_not_arriving_is_failed(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.stow_ok = False
+    client.post('/api/arm/stow', headers=hdr)
+    wait(app)
+    m = client.get('/api/state').json()['motion']
+    assert m['state'] == 'failed' and 'did not reach the stowed pose' in m['result']['reason']
+    assert any('stow: failed' in t for t in log_texts(client))
+
+
+def test_pick_logs_stages_and_leaves_object_carriable(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    client.post('/api/pick/box', json=BOX, headers=hdr)
+    wait(app)
+    texts = log_texts(client)
+    assert 'pick: searching for grasp' in texts and 'pick: done' in texts
+    assert client.get('/api/state').json()['holding']
+    assert robot.carry_state == 'carriable'

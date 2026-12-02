@@ -22,6 +22,7 @@ BOX_SIZE = (0.6, 0.8)          # x (depth), y (width)
 BOX_TOP = 0.74
 STOW = (0.55, 0.0, 0.45)
 READY = (0.75, 0.0, 0.75)
+CARRY = (0.65, 0.0, 0.05)      # hand in the body frame after a pick (arm_carry)
 
 
 def _box_contains(x, y) -> bool:
@@ -59,6 +60,9 @@ class FakeRobotIO:
         self.stowed = True
         self.entered = threading.Event()
         self.gripper_open = False
+        self.holding = False
+        self.carry_state = 'carriable_and_stowable'
+        self.pick_result = {'ok': True, 'reason': None, 'state': 'grasp_succeeded'}
         self.body_z = BODY_Z
         self.body_x = self.body_y = self.body_yaw = 0.0
         self.hand = SE3Pose(*STOW, Quat())
@@ -89,7 +93,7 @@ class FakeRobotIO:
             'odom_T_body': body, 'odom_T_flat_body': body, 'odom_T_hand': self.hand,
             'ground_z_odom': 0.0,
             'feet_body': [(sx * 0.32, sy * 0.17, -self.body_z) for sx in (1, -1) for sy in (1, -1)],
-            'gripper_open_pct': 100.0 if self.gripper_open else 0.0, 'holding': False,
+            'gripper_open_pct': 100.0 if self.gripper_open else 0.0, 'holding': self.holding, 'carry_state': self.carry_state,
             'arm_stowed': self.stowed,
             'force': (0.0, 0.0, 0.0), 'powered_on': self.powered_on,
             'estopped': self.estopped,
@@ -111,10 +115,14 @@ class FakeRobotIO:
         return scan.crop_and_voxel(allp, (0.0, 0.0), 0.0), counts, {}
 
     def hand_image(self) -> bytes:
+        return self.camera_image('hand')
+
+    def camera_image(self, name) -> bytes:
         import cv2  # lazy
-        img = np.full((480, 640, 3), 90, np.uint8)
-        cv2.rectangle(img, (80, 60), (560, 420), (40, 120, 200), -1)
-        cv2.putText(img, 'FAKE HAND CAM', (190, 250), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+        h, w = (480, 640) if name == 'hand' else (640, 480)    # front cams shown upright
+        img = np.full((h, w, 3), 90, np.uint8)
+        cv2.rectangle(img, (60, 60), (w - 60, h - 60), (40, 120, 200), -1)
+        cv2.putText(img, f'FAKE {name.upper()}', (80, h // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
                     (255, 255, 255), 2)
         return cv2.imencode('.jpg', img)[1].tobytes()
 
@@ -177,11 +185,20 @@ class FakeRobotIO:
     def set_gripper(self, open_: bool) -> None:
         self._rec('set_gripper', open_=open_)
         self.gripper_open = open_
+        if open_:
+            self.holding, self.carry_state = False, 'carriable_and_stowable'
 
     def retract(self, dz, *, body_height) -> None:
         self._rec('retract', dz=dz, body_height=body_height)
         h = self.hand
         self.hand = SE3Pose(h.x, h.y, h.z + dz, h.rot)
+
+    def look_down(self, *, body_height) -> bool:
+        self._rec('look_down', body_height=body_height)
+        body = SE3Pose(self.body_x, self.body_y, self.body_z, Quat.from_yaw(self.body_yaw))
+        self.hand = arm.look_down_pose(body)
+        self.stowed = False
+        return True
 
     def stow(self, *, body_height) -> bool:
         self._rec('stow', body_height=body_height)
@@ -201,6 +218,30 @@ class FakeRobotIO:
     def stand(self, height) -> None:
         self._rec('stand', height=height)
         self.body_z = BODY_Z + height
+
+    def _picked(self, stop_event, on_state=None):
+        if on_state:
+            on_state('searching_for_grasp')
+        self.entered.set()
+        if self.gate is not None:
+            self.gate.wait(10.0)
+        if stop_event is not None and stop_event.is_set():
+            return {'ok': False, 'reason': 'stopped', 'state': 'moving_to_grasp'}
+        if self.pick_result['ok']:
+            self.holding, self.gripper_open, self.stowed = True, False, False
+            self.carry_state = 'carriable'        # utils.grasp overrides to carriable
+            body = SE3Pose(self.body_x, self.body_y, self.body_z, Quat.from_yaw(self.body_yaw))
+            self.hand = body * SE3Pose(*CARRY, Quat())
+        return dict(self.pick_result)
+
+    def pick_in_image(self, camera, u, v, mode, *, stop_event=None, on_state=None) -> dict:
+        self._rec('pick_in_image', camera=camera, u=u, v=v, mode=mode)
+        return self._picked(stop_event, on_state)
+
+    def pick_ray(self, start, end, mode, *, stop_event=None, on_state=None) -> dict:
+        self._rec('pick_ray', start=np.asarray(start, float), end=np.asarray(end, float),
+                  mode=mode)
+        return self._picked(stop_event, on_state)
 
     def walk_to(self, x, y, yaw, *, stop_event=None) -> dict:
         """Teleport the body (and the hand with it) to the goal."""
