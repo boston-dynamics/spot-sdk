@@ -15,7 +15,8 @@ from bosdyn.client.math_helpers import Quat, SE3Pose
 from arm_studio import scan
 from utils import arm
 
-BODY_Z = 0.52
+BODY_Z = 0.515          # body origin above ground at stand height 0
+SIT_Z = 0.15
 BOX_CENTER = (0.8, 0.0)
 BOX_SIZE = (0.6, 0.8)          # x (depth), y (width)
 BOX_TOP = 0.74
@@ -51,10 +52,11 @@ class FakeRobotIO:
         self.powered_on = False
         self.no_depth = False
         self.jog_error: str | None = None
+        self.stop_error: str | None = None          # tests: make stop() raise
         self.gate: threading.Event | None = None     # tests: block move_to_target
         self.entered = threading.Event()
         self.gripper_open = False
-        self.body_height = 0.0
+        self.body_z = BODY_Z
         self.hand = SE3Pose(*STOW, Quat())
         self._lock = threading.Lock()
 
@@ -77,7 +79,7 @@ class FakeRobotIO:
     # --- reads -------------------------------------------------------------------
 
     def state(self) -> dict:
-        body = SE3Pose(0.0, 0.0, BODY_Z + self.body_height, Quat())
+        body = SE3Pose(0.0, 0.0, self.body_z, Quat())
         return {
             'odom_T_body': body, 'odom_T_flat_body': body, 'odom_T_hand': self.hand,
             'ground_z_odom': 0.0,
@@ -129,6 +131,7 @@ class FakeRobotIO:
                                            object_offset_m)
         self.hand = SE3Pose(hover[0], hover[1], hover[2], q)
         bh = arm.CROUCH_BODY_HEIGHT_M if p_odom[2] < arm.CROUCH_BELOW_M else 0.0
+        self.body_z = BODY_Z + bh   # move_to_target stands/crouches first
         return {'ok': True, 'reason': None, 'hover': hover.tolist(), 'final': final.tolist(),
                 'body_height': bh}
 
@@ -177,11 +180,11 @@ class FakeRobotIO:
 
     def stand(self, height) -> None:
         self._rec('stand', height=height)
-        self.body_height = height
+        self.body_z = BODY_Z + height
 
     def sit(self) -> None:
         self._rec('sit')
-        self.body_height = -0.3
+        self.body_z = SIT_Z
 
     def power_on(self) -> None:
         self._rec('power_on')
@@ -190,6 +193,8 @@ class FakeRobotIO:
     def stop(self) -> None:
         with self._lock:
             self.calls.append(('stop', {}))
+        if self.stop_error:
+            raise RuntimeError(self.stop_error)
 
 
 def make_fake_session():

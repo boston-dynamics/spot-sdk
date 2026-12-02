@@ -104,11 +104,72 @@ def test_move_ok_calls_move_to_target(env):
     assert st['motion']['name'] == 'move' and st['motion']['state'] == 'done'
 
 
-def test_stop_always_allowed(env):
-    client, _, robot, _ = env
+def test_stop_in_observe_sets_flag_without_command(env):
+    client, app, robot, _ = env
     r = client.post('/api/stop')
     assert r.status_code == 200
+    assert 'tablet' in r.json()['note']
+    assert app.state.motion.stop_event.is_set()
+    assert 'stop' not in names(robot)
+
+
+def test_stop_in_control_sends_stop(env):
+    client, _, robot, _ = env
+    take(client)
+    assert client.post('/api/stop').status_code == 200
     assert 'stop' in names(robot)
+    robot.stop_error = 'lease error'
+    r = client.post('/api/stop')
+    assert r.status_code == 502 and 'lease error' in r.json()['detail']
+
+
+def test_release_when_stop_raises_still_releases(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    lease = app.state.session.lease_client
+    robot.gate = threading.Event()
+    body = {'target': IN_REACH, 'constraint': TOP_DOWN}
+    assert client.post('/api/arm/move', json=body, headers=hdr).status_code == 200
+    assert robot.entered.wait(2.0)
+    robot.stop_error = 'boom'
+    r = client.post('/api/control/release', headers=hdr)
+    assert r.status_code == 200
+    assert client.get('/api/state').json()['mode'] == 'observe'
+    assert lease.return_calls == 1
+    assert app.state.motion.stop_event.is_set()
+
+
+def test_sitting_blocks_arm_motions(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    assert client.post('/api/body/sit', headers=hdr).status_code == 200
+    wait(app)
+    robot.calls.clear()
+    assert client.get('/api/state').json()['sitting'] is True
+    for path, body in [('/api/arm/stow', None), ('/api/arm/ready', None),
+                       ('/api/arm/jog', {'dx': 0.01}), ('/api/gripper', {'open': True}),
+                       ('/api/arm/contact', {}),
+                       ('/api/arm/move', {'target': IN_REACH, 'constraint': TOP_DOWN})]:
+        r = client.post(path, json=body, headers=hdr)
+        assert r.status_code == 409 and 'sitting' in r.json()['detail'], path
+    assert robot.calls == []
+    # Standing again re-enables them.
+    assert client.post('/api/body/stand', json={'height': 0.0}, headers=hdr).status_code == 200
+    wait(app)
+    assert client.post('/api/arm/stow', headers=hdr).status_code == 200
+
+
+def test_arm_motions_use_live_body_height(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.body_z = 0.364            # tablet crouched the robot to -0.15
+    assert client.post('/api/arm/jog', json={'dz': 0.01}, headers=hdr).status_code == 200
+    assert client.post('/api/arm/contact', json={}, headers=hdr).status_code == 200
+    wait(app)
+    by = dict(robot.calls)
+    assert by['jog']['body_height'] == pytest.approx(-0.15, abs=0.01)
+    assert by['contact_along_axis']['body_height'] == pytest.approx(-0.15, abs=0.01)
+    assert client.get('/api/state').json()['body_height'] == pytest.approx(-0.15, abs=0.01)
 
 
 def test_second_motion_while_running_409(env):

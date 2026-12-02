@@ -36,6 +36,9 @@ OVERSHOOT_M = 0.05          # place: contact travel = clearance + overshoot
 RETRACT_M = 0.15
 GRIPPER_SETTLE_S = 1.2      # wait after opening before retracting (as in spot_deliver)
 SHOULDER_X_M = 0.29         # arm base ahead of the body origin (sideways auto-heading)
+NOMINAL_BODY_ABOVE_GROUND_M = 0.515   # measured: 0.515 at stand height 0, 0.364 at -0.15
+SITTING_BELOW_M = 0.30      # body origin lower than this above ground -> sitting
+BODY_HEIGHT_MIN, BODY_HEIGHT_MAX = -0.3, 0.2   # same range as StandReq
 
 
 # --- helpers --------------------------------------------------------------------
@@ -72,6 +75,13 @@ def resolve_constraint(c: ConstraintIn, p_odom, odom_T_body) -> arm.Constraint:
     return arm.Constraint('sideways', arm._wrap_deg(math.degrees(heading - yaw)))
 
 
+def body_height_from_state(st) -> tuple[float, bool]:
+    """(stand body_height to build arm commands on, sitting) from live body z above ground."""
+    above = st['odom_T_body'].z - st['ground_z_odom']
+    h = min(BODY_HEIGHT_MAX, max(BODY_HEIGHT_MIN, above - NOMINAL_BODY_ABOVE_GROUND_M))
+    return h, above < SITTING_BELOW_M
+
+
 # --- app ------------------------------------------------------------------------
 
 def create_app(session, robot, tasks_path: str) -> FastAPI:
@@ -79,7 +89,7 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
     app = FastAPI(title='arm_studio')
     motion = MotionRunner()
     app.state.motion = motion
-    app.state.body_height = 0.0
+    app.state.session = session
     app.state.force_baseline = (0.0, 0.0, 0.0)
     tasks_lock = threading.Lock()
 
@@ -128,16 +138,19 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             raise HTTPException(502, f'{name} failed: {type(e).__name__}: {e}') from e
         return {'ok': True}
 
+    def _arm_ready(request: Request) -> tuple[dict, float]:
+        """Gate an arm motion; 409 if sitting. Returns (state, live body_height)."""
+        _gate(request)
+        st = _state()
+        h, sitting = body_height_from_state(st)
+        if sitting:
+            raise HTTPException(409, 'robot is sitting — stand first')
+        return st, h
+
     def _reach_check(p, st):
         problem = arm.reach_problem(p, st['odom_T_body'], st['ground_z_odom'])
         if problem:
             raise HTTPException(422, problem)
-
-    def _move(p, c, clearance_m, object_offset_m):
-        res = robot.move_to_target(p, c, clearance_m=clearance_m, object_offset_m=object_offset_m)
-        if res.get('body_height') is not None:
-            app.state.body_height = res['body_height']
-        return res
 
     # --- reads ---------------------------------------------------------------------
 
@@ -151,12 +164,13 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         rel = tasks.from_odom([hand.x, hand.y, hand.z], fb, ground)
         f = st['force']
         b = app.state.force_baseline
+        bh, sitting = body_height_from_state(st)
         return {
             **session.status(),
             'estopped': st['estopped'], 'estop_states': st['estop_states'],
             'powered_on': st['powered_on'], 'battery_pct': st['battery_pct'],
             'odom_T_body': _pose(body), 'ground_z_odom': ground,
-            'body_height': app.state.body_height,
+            'body_height': bh, 'sitting': sitting,
             'hand': {'odom': _pose(hand), 'height_m': rel.height_m, 'forward_m': rel.forward_m,
                      'left_m': rel.left_m, 'orientation': mode, 'angle_deg': angle},
             'gripper_open_pct': st['gripper_open_pct'], 'holding': st['holding'],
@@ -213,7 +227,11 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         except ControlError as e:
             raise HTTPException(409, str(e)) from e
         if motion.busy():
-            post_stop()
+            motion.stop_event.set()
+            try:
+                robot.stop()
+            except Exception:  # noqa: BLE001 -- releasing the lease matters more
+                LOG.exception('stop before release failed')
         try:
             session.release(request.headers.get(TOKEN_HEADER))
         except ControlError as e:
@@ -223,6 +241,9 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
     @app.post('/api/stop')
     def post_stop():
         motion.stop_event.set()
+        if session.mode != 'control':
+            # No lease: a robot_command would fail. The tablet holds the lease and the stop.
+            return {'ok': True, 'note': 'not in control — use the tablet to stop'}
         try:
             robot.stop()
         except Exception as e:  # noqa: BLE001
@@ -233,49 +254,45 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
 
     @app.post('/api/arm/move')
     def post_move(req: MoveReq, request: Request):
-        _gate(request)
-        st = _state()
+        st, _ = _arm_ready(request)
         p = np.asarray(req.target, dtype=float)
         _reach_check(p, st)
         c = resolve_constraint(req.constraint, p, st['odom_T_body'])
-        return _start('move', lambda stop: _move(p, c, req.clearance_m, req.object_offset_m))
+        return _start('move', lambda stop: robot.move_to_target(
+            p, c, clearance_m=req.clearance_m, object_offset_m=req.object_offset_m))
 
     @app.post('/api/arm/contact')
     def post_contact(req: ContactReq, request: Request):
-        _gate(request)
+        _, bh = _arm_ready(request)
         return _start('contact', lambda stop: robot.contact_along_axis(
             max_travel_m=req.max_travel_m, contact_n=req.contact_n,
-            body_height=app.state.body_height, stop_event=stop))
+            body_height=bh, stop_event=stop))
 
     @app.post('/api/arm/jog')
     def post_jog(req: JogReq, request: Request):
-        _gate(request)
+        _, bh = _arm_ready(request)
         return _sync('jog', lambda stop: robot.jog(req.dx, req.dy, req.dz, req.dangle_deg,
-                                                   body_height=app.state.body_height))
+                                                   body_height=bh))
 
     @app.post('/api/gripper')
     def post_gripper(req: GripperReq, request: Request):
-        _gate(request)
+        _arm_ready(request)
         return _sync('gripper', lambda stop: robot.set_gripper(req.open))
 
     @app.post('/api/arm/stow')
     def post_stow(request: Request):
-        _gate(request)
-        return _start('stow', lambda stop: robot.stow(body_height=app.state.body_height))
+        _, bh = _arm_ready(request)
+        return _start('stow', lambda stop: robot.stow(body_height=bh))
 
     @app.post('/api/arm/ready')
     def post_ready(request: Request):
-        _gate(request)
-        return _start('ready', lambda stop: robot.ready(body_height=app.state.body_height))
+        _, bh = _arm_ready(request)
+        return _start('ready', lambda stop: robot.ready(body_height=bh))
 
     @app.post('/api/body/stand')
     def post_stand(req: StandReq, request: Request):
         _gate(request)
-
-        def run(stop):
-            robot.stand(req.height)
-            app.state.body_height = req.height
-        return _start('stand', run)
+        return _start('stand', lambda stop: robot.stand(req.height))
 
     @app.post('/api/body/sit')
     def post_sit(request: Request):
@@ -329,23 +346,26 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
 
     @app.post('/api/tasks/{name}/run')
     def post_run_task(name: str, request: Request):
-        _gate(request)
+        st, _ = _arm_ready(request)
         with tasks_lock:
             task = next((t for t in _load().tasks if t.name == name), None)
         if task is None:
             raise HTTPException(404, f'no task {name!r}')
-        st = _state()
         p = tasks.to_odom(task.target, st['odom_T_flat_body'], st['ground_z_odom'])
         _reach_check(p, st)
         c = arm.Constraint(task.constraint.mode, task.constraint.angle_deg)
 
         def run(stop):
-            steps = {'move': _move(p, c, task.clearance_m, task.object_offset_m)}
+            steps = {'move': robot.move_to_target(p, c, clearance_m=task.clearance_m,
+                                                  object_offset_m=task.object_offset_m)}
             if not steps['move'].get('ok'):
                 return {'ok': False, 'reason': steps['move'].get('reason'), 'steps': steps}
             if task.action == 'pose' or stop.is_set():
                 return {'ok': not stop.is_set(), 'steps': steps}
-            bh = app.state.body_height
+            # Height move just commanded (crouch or 0); live state may still lag it.
+            bh = steps['move'].get('body_height')
+            if bh is None:
+                bh = body_height_from_state(robot.state())[0]
             steps['contact'] = robot.contact_along_axis(
                 max_travel_m=task.clearance_m + OVERSHOOT_M, contact_n=task.contact_n,
                 body_height=bh, stop_event=stop)
