@@ -1,0 +1,205 @@
+"""Robot-free stand-ins for `--fake` mode and the server tests.
+
+FakeRobotIO implements the RobotIO interface with a synthetic world: flat floor
+(z = 0) and a 0.6 x 0.8 m box top at 0.74 m centred 0.8 m ahead of the body.
+Motion calls are recorded in `calls` and the hand follows the last command.
+"""
+from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
+from bosdyn.client.math_helpers import Quat, SE3Pose
+
+from arm_studio import scan
+from utils import arm
+
+BODY_Z = 0.52
+BOX_CENTER = (0.8, 0.0)
+BOX_SIZE = (0.6, 0.8)          # x (depth), y (width)
+BOX_TOP = 0.74
+STOW = (0.55, 0.0, 0.45)
+READY = (0.75, 0.0, 0.75)
+
+
+def _box_contains(x, y) -> bool:
+    return (abs(x - BOX_CENTER[0]) <= BOX_SIZE[0] / 2 and
+            abs(y - BOX_CENTER[1]) <= BOX_SIZE[1] / 2)
+
+
+def _grid(x0, x1, y0, y1, step, z):
+    xs, ys = np.meshgrid(np.arange(x0, x1 + 1e-9, step), np.arange(y0, y1 + 1e-9, step))
+    return np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, z)])
+
+
+def synthetic_points() -> dict:
+    floor = _grid(-3, 3, -3, 3, 0.05, 0.0)
+    floor = floor[np.hypot(floor[:, 0], floor[:, 1]) <= 3.0]
+    cx, cy = BOX_CENTER
+    dx, dy = BOX_SIZE[0] / 2, BOX_SIZE[1] / 2
+    top = _grid(cx - dx, cx + dx, cy - dy, cy + dy, 0.02, BOX_TOP)
+    near = floor[np.hypot(floor[:, 0], floor[:, 1]) <= 1.5]
+    return {'lidar': np.vstack([floor, top]), 'body': np.vstack([near, top]), 'hand': top}
+
+
+class FakeRobotIO:
+    def __init__(self, delay_s: float = 0.0):
+        self.delay_s = delay_s
+        self.calls: list[tuple[str, dict]] = []
+        self.estopped = False
+        self.powered_on = False
+        self.no_depth = False
+        self.jog_error: str | None = None
+        self.gate: threading.Event | None = None     # tests: block move_to_target
+        self.entered = threading.Event()
+        self.gripper_open = False
+        self.body_height = 0.0
+        self.hand = SE3Pose(*STOW, Quat())
+        self._lock = threading.Lock()
+
+    # --- test helpers ----------------------------------------------------------
+
+    def set_hand_top_down(self, p, angle_deg=0.0):
+        q = arm.orientation_quat(arm.Constraint('top_down', angle_deg), 0.0)
+        self.hand = SE3Pose(p[0], p[1], p[2], q)
+
+    def release_gate(self):
+        if self.gate is not None:
+            self.gate.set()
+
+    def _rec(self, name, **kw):
+        with self._lock:
+            self.calls.append((name, kw))
+        if self.delay_s:
+            time.sleep(self.delay_s)
+
+    # --- reads -------------------------------------------------------------------
+
+    def state(self) -> dict:
+        body = SE3Pose(0.0, 0.0, BODY_Z + self.body_height, Quat())
+        return {
+            'odom_T_body': body, 'odom_T_flat_body': body, 'odom_T_hand': self.hand,
+            'ground_z_odom': 0.0,
+            'gripper_open_pct': 100.0 if self.gripper_open else 0.0, 'holding': False,
+            'force': (0.0, 0.0, 0.0), 'powered_on': self.powered_on,
+            'estopped': self.estopped,
+            'estop_states': [{'name': 'fake', 'estopped': self.estopped}],
+            'battery_pct': 87.0,
+        }
+
+    def is_estopped(self) -> bool:
+        return self.estopped
+
+    def scan(self, sources):
+        pts = synthetic_points()
+        chunks, counts = [], {}
+        for g in sources:
+            p = scan.crop_and_voxel(pts[g], (0.0, 0.0), 0.0)
+            counts[g] = len(p)
+            chunks.append(p)
+        allp = np.vstack(chunks) if chunks else np.zeros((0, 3))
+        return scan.crop_and_voxel(allp, (0.0, 0.0), 0.0), counts, {}
+
+    def hand_image(self) -> bytes:
+        import cv2  # lazy
+        img = np.full((480, 640, 3), 90, np.uint8)
+        cv2.rectangle(img, (80, 60), (560, 420), (40, 120, 200), -1)
+        cv2.putText(img, 'FAKE HAND CAM', (190, 250), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                    (255, 255, 255), 2)
+        return cv2.imencode('.jpg', img)[1].tobytes()
+
+    def point_from_pixel(self, u, v):
+        if self.no_depth:
+            return None
+        x = BOX_CENTER[0] + (240 - v) / 480 * BOX_SIZE[0]
+        y = BOX_CENTER[1] + (320 - u) / 640 * BOX_SIZE[1]
+        return np.array([x, y, BOX_TOP])
+
+    # --- motion ------------------------------------------------------------------
+
+    def move_to_target(self, p_odom, c, *, clearance_m, object_offset_m) -> dict:
+        self._rec('move_to_target', p_odom=np.asarray(p_odom, float), c=c,
+                  clearance_m=clearance_m, object_offset_m=object_offset_m)
+        self.entered.set()
+        if self.gate is not None:
+            self.gate.wait(10.0)
+        q = arm.orientation_quat(c, 0.0)
+        hover, final = arm.hover_and_final(np.asarray(p_odom, float), q, clearance_m,
+                                           object_offset_m)
+        self.hand = SE3Pose(hover[0], hover[1], hover[2], q)
+        bh = arm.CROUCH_BODY_HEIGHT_M if p_odom[2] < arm.CROUCH_BELOW_M else 0.0
+        return {'ok': True, 'reason': None, 'hover': hover.tolist(), 'final': final.tolist(),
+                'body_height': bh}
+
+    def contact_along_axis(self, *, max_travel_m, contact_n, body_height, stop_event) -> dict:
+        self._rec('contact_along_axis', max_travel_m=max_travel_m, contact_n=contact_n,
+                  body_height=body_height, stop_event=stop_event)
+        h = self.hand
+        axis = arm.gripper_axis(h.rot)
+        travel = max_travel_m
+        if axis[2] < -0.9:  # descending: stop at the surface (fingertips ~5 cm past hand)
+            surface = BOX_TOP if _box_contains(h.x, h.y) else 0.0
+            travel = min(max_travel_m, max(0.0, (h.z - 0.05 - surface) / -axis[2]))
+        p = np.array([h.x, h.y, h.z]) + axis * travel
+        self.hand = SE3Pose(p[0], p[1], p[2], h.rot)
+        contact = travel < max_travel_m - 1e-9
+        return {'contact': contact, 'max_force_delta_n': contact_n + 1 if contact else 0.5,
+                'travel_m': travel}
+
+    def jog(self, dx, dy, dz, dangle_deg, *, body_height) -> None:
+        self._rec('jog', dx=dx, dy=dy, dz=dz, dangle_deg=dangle_deg, body_height=body_height)
+        if self.jog_error:
+            raise ValueError(self.jog_error)
+        new = arm.jog_target(self.hand, 0.0, dx, dy, dz, dangle_deg)
+        problem = arm.reach_problem([new.x, new.y, new.z], self.state()['odom_T_body'], 0.0)
+        if problem:
+            raise ValueError(problem)
+        self.hand = new
+
+    def set_gripper(self, open_: bool) -> None:
+        self._rec('set_gripper', open_=open_)
+        self.gripper_open = open_
+
+    def retract(self, dz, *, body_height) -> None:
+        self._rec('retract', dz=dz, body_height=body_height)
+        h = self.hand
+        self.hand = SE3Pose(h.x, h.y, h.z + dz, h.rot)
+
+    def stow(self, *, body_height) -> None:
+        self._rec('stow', body_height=body_height)
+        self.hand = SE3Pose(*STOW, Quat())
+        self.gripper_open = False
+
+    def ready(self, *, body_height) -> None:
+        self._rec('ready', body_height=body_height)
+        self.hand = SE3Pose(*READY, Quat())
+
+    def stand(self, height) -> None:
+        self._rec('stand', height=height)
+        self.body_height = height
+
+    def sit(self) -> None:
+        self._rec('sit')
+        self.body_height = -0.3
+
+    def power_on(self) -> None:
+        self._rec('power_on')
+        self.powered_on = True
+
+    def stop(self) -> None:
+        with self._lock:
+            self.calls.append(('stop', {}))
+
+
+def make_fake_session():
+    """A real LiveSession wired to fake lease/e-stop clients (patches keepalive classes)."""
+    from utils import live_session as ls
+    from utils.tests.fakes import (FakeEstopClient, FakeEstopEndpoint, FakeKeepAlive,
+                                   FakeLeaseClient, FakeRobot)
+    ls.LeaseKeepAlive = FakeKeepAlive
+    ls.EstopKeepAlive = FakeKeepAlive
+    ls.EstopEndpoint = FakeEstopEndpoint
+    return ls.LiveSession(FakeRobot(), lease_client=FakeLeaseClient(),
+                          estop_client=FakeEstopClient())
+

@@ -1,0 +1,400 @@
+"""arm_studio: live arm workspace for Spot (FastAPI backend).
+
+Observe by default (reads only). Motion endpoints need Control: the browser tab
+that took control sends its token in the X-Control-Token header. One motion runs
+at a time in a background worker; POST /api/stop is always allowed.
+
+    PYTHONPATH=src python -m arm_studio.server SPOT_IP [--host 127.0.0.1] [--port 8090]
+    PYTHONPATH=src python -m arm_studio.server --fake      # no robot, synthetic world
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import threading
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.staticfiles import StaticFiles
+
+from arm_studio import scan, tasks
+from arm_studio.api_models import (CaptureReq, ConstraintIn, ContactReq, GripperReq, JogReq,
+                                   MoveReq, PixelReq, StandReq, TakeReq)
+from arm_studio.motion import Busy, MotionRunner
+from utils import arm
+from utils.live_session import ControlError
+
+LOG = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).parent / 'static'
+TOKEN_HEADER = 'X-Control-Token'
+OVERSHOOT_M = 0.05          # place: contact travel = clearance + overshoot
+RETRACT_M = 0.15
+GRIPPER_SETTLE_S = 1.2      # wait after opening before retracting (as in spot_deliver)
+SHOULDER_X_M = 0.29         # arm base ahead of the body origin (sideways auto-heading)
+
+
+# --- helpers --------------------------------------------------------------------
+
+def _pose(p) -> dict:
+    return {'x': p.x, 'y': p.y, 'z': p.z, 'qw': p.rot.w, 'qx': p.rot.x, 'qy': p.rot.y,
+            'qz': p.rot.z, 'yaw': p.rot.to_yaw()}
+
+
+def infer_constraint(q, body_yaw) -> tuple[str, float, Optional[str]]:
+    """(mode, angle_deg, warning): orientation class, or the nearest of the two if 'other'."""
+    mode, angle = arm.classify_orientation(q, body_yaw)
+    if mode != 'other':
+        return mode, angle, None
+    m = q.to_matrix()
+    axis = m[:, 0]
+    if axis[2] < -math.sin(math.radians(45)):
+        mode, v = 'top_down', m[:, 1]
+    else:
+        mode, v = 'sideways', axis
+    angle = arm._wrap_deg(math.degrees(math.atan2(v[1], v[0]) - body_yaw))
+    return mode, angle, f'hand orientation is neither top_down nor sideways; using {mode}'
+
+
+def resolve_constraint(c: ConstraintIn, p_odom, odom_T_body) -> arm.Constraint:
+    if c.angle_deg is not None:
+        return arm.Constraint(c.mode, c.angle_deg)
+    if c.mode == 'top_down':
+        return arm.Constraint('top_down', 0.0)
+    yaw = odom_T_body.rot.to_yaw()
+    sx = odom_T_body.x + SHOULDER_X_M * math.cos(yaw)
+    sy = odom_T_body.y + SHOULDER_X_M * math.sin(yaw)
+    heading = math.atan2(p_odom[1] - sy, p_odom[0] - sx)
+    return arm.Constraint('sideways', arm._wrap_deg(math.degrees(heading - yaw)))
+
+
+# --- app ------------------------------------------------------------------------
+
+def create_app(session, robot, tasks_path: str) -> FastAPI:
+    """`session`: utils.live_session.LiveSession; `robot`: RobotIO or FakeRobotIO."""
+    app = FastAPI(title='arm_studio')
+    motion = MotionRunner()
+    app.state.motion = motion
+    app.state.body_height = 0.0
+    app.state.force_baseline = (0.0, 0.0, 0.0)
+    tasks_lock = threading.Lock()
+
+    def _state() -> dict:
+        try:
+            return robot.state()
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'robot state failed: {type(e).__name__}: {e}') from e
+
+    def _gate(request: Request) -> None:
+        try:
+            session.require_control(request.headers.get(TOKEN_HEADER))
+        except ControlError as e:
+            raise HTTPException(409, str(e)) from e
+        try:
+            estopped = robot.is_estopped()
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'e-stop check failed: {e}') from e
+        if estopped:
+            raise HTTPException(409, 'robot is e-stopped')
+        if motion.busy():
+            raise HTTPException(409, f"motion {motion.status['name']!r} is running")
+
+    def _baseline():
+        try:
+            app.state.force_baseline = tuple(robot.state()['force'])
+        except Exception:  # noqa: BLE001
+            LOG.warning('force baseline read failed', exc_info=True)
+
+    def _start(name, fn):
+        _baseline()
+        try:
+            motion.start(name, fn)
+        except Busy as e:
+            raise HTTPException(409, str(e)) from e
+        return {'ok': True, 'motion': name}
+
+    def _sync(name, fn):
+        try:
+            motion.run_sync(name, fn)
+        except Busy as e:
+            raise HTTPException(409, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'{name} failed: {type(e).__name__}: {e}') from e
+        return {'ok': True}
+
+    def _reach_check(p, st):
+        problem = arm.reach_problem(p, st['odom_T_body'], st['ground_z_odom'])
+        if problem:
+            raise HTTPException(422, problem)
+
+    def _move(p, c, clearance_m, object_offset_m):
+        res = robot.move_to_target(p, c, clearance_m=clearance_m, object_offset_m=object_offset_m)
+        if res.get('body_height') is not None:
+            app.state.body_height = res['body_height']
+        return res
+
+    # --- reads ---------------------------------------------------------------------
+
+    @app.get('/api/state')
+    def get_state():
+        st = _state()
+        body, hand, fb = st['odom_T_body'], st['odom_T_hand'], st['odom_T_flat_body']
+        ground = st['ground_z_odom']
+        yaw = body.rot.to_yaw()
+        mode, angle = arm.classify_orientation(hand.rot, yaw)
+        rel = tasks.from_odom([hand.x, hand.y, hand.z], fb, ground)
+        f = st['force']
+        b = app.state.force_baseline
+        return {
+            **session.status(),
+            'estopped': st['estopped'], 'estop_states': st['estop_states'],
+            'powered_on': st['powered_on'], 'battery_pct': st['battery_pct'],
+            'odom_T_body': _pose(body), 'ground_z_odom': ground,
+            'body_height': app.state.body_height,
+            'hand': {'odom': _pose(hand), 'height_m': rel.height_m, 'forward_m': rel.forward_m,
+                     'left_m': rel.left_m, 'orientation': mode, 'angle_deg': angle},
+            'gripper_open_pct': st['gripper_open_pct'], 'holding': st['holding'],
+            'force': {'x': f[0], 'y': f[1], 'z': f[2],
+                      'delta': math.sqrt(sum((f[i] - b[i]) ** 2 for i in range(3)))},
+            'motion': dict(motion.status),
+        }
+
+    @app.get('/api/scan')
+    def get_scan(sources: str = 'lidar,body,hand'):
+        groups = [s.strip() for s in sources.split(',') if s.strip()]
+        bad = [g for g in groups if g not in scan.SOURCES]
+        if bad or not groups:
+            raise HTTPException(422, f'unknown sources {bad}; expected {sorted(scan.SOURCES)}')
+        try:
+            pts, counts, errors = robot.scan(groups)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'scan failed: {type(e).__name__}: {e}') from e
+        return Response(np.asarray(pts, dtype='<f4').tobytes(),
+                        media_type='application/octet-stream',
+                        headers={'X-Counts': json.dumps(counts), 'X-Errors': json.dumps(errors)})
+
+    @app.get('/api/hand_image')
+    def get_hand_image():
+        try:
+            data = robot.hand_image()
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'hand image failed: {type(e).__name__}: {e}') from e
+        return Response(data, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+    @app.post('/api/target/from_pixel')
+    def post_from_pixel(req: PixelReq):
+        try:
+            p = robot.point_from_pixel(req.u, req.v)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'depth lookup failed: {type(e).__name__}: {e}') from e
+        if p is None:
+            raise HTTPException(422, 'no depth at that pixel')
+        return {'p_odom': [float(v) for v in p]}
+
+    # --- control -------------------------------------------------------------------
+
+    @app.post('/api/control/take')
+    def post_take(req: TakeReq):
+        try:
+            return {'token': session.take_control(own_estop=req.own_estop, force=req.force)}
+        except ControlError as e:
+            raise HTTPException(409, str(e)) from e
+
+    @app.post('/api/control/release')
+    def post_release(request: Request):
+        try:
+            session.require_control(request.headers.get(TOKEN_HEADER))
+        except ControlError as e:
+            raise HTTPException(409, str(e)) from e
+        if motion.busy():
+            post_stop()
+        try:
+            session.release(request.headers.get(TOKEN_HEADER))
+        except ControlError as e:
+            raise HTTPException(409, str(e)) from e
+        return {'ok': True}
+
+    @app.post('/api/stop')
+    def post_stop():
+        motion.stop_event.set()
+        try:
+            robot.stop()
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'stop failed: {type(e).__name__}: {e}') from e
+        return {'ok': True}
+
+    # --- motion --------------------------------------------------------------------
+
+    @app.post('/api/arm/move')
+    def post_move(req: MoveReq, request: Request):
+        _gate(request)
+        st = _state()
+        p = np.asarray(req.target, dtype=float)
+        _reach_check(p, st)
+        c = resolve_constraint(req.constraint, p, st['odom_T_body'])
+        return _start('move', lambda stop: _move(p, c, req.clearance_m, req.object_offset_m))
+
+    @app.post('/api/arm/contact')
+    def post_contact(req: ContactReq, request: Request):
+        _gate(request)
+        return _start('contact', lambda stop: robot.contact_along_axis(
+            max_travel_m=req.max_travel_m, contact_n=req.contact_n,
+            body_height=app.state.body_height, stop_event=stop))
+
+    @app.post('/api/arm/jog')
+    def post_jog(req: JogReq, request: Request):
+        _gate(request)
+        return _sync('jog', lambda stop: robot.jog(req.dx, req.dy, req.dz, req.dangle_deg,
+                                                   body_height=app.state.body_height))
+
+    @app.post('/api/gripper')
+    def post_gripper(req: GripperReq, request: Request):
+        _gate(request)
+        return _sync('gripper', lambda stop: robot.set_gripper(req.open))
+
+    @app.post('/api/arm/stow')
+    def post_stow(request: Request):
+        _gate(request)
+        return _start('stow', lambda stop: robot.stow(body_height=app.state.body_height))
+
+    @app.post('/api/arm/ready')
+    def post_ready(request: Request):
+        _gate(request)
+        return _start('ready', lambda stop: robot.ready(body_height=app.state.body_height))
+
+    @app.post('/api/body/stand')
+    def post_stand(req: StandReq, request: Request):
+        _gate(request)
+
+        def run(stop):
+            robot.stand(req.height)
+            app.state.body_height = req.height
+        return _start('stand', run)
+
+    @app.post('/api/body/sit')
+    def post_sit(request: Request):
+        _gate(request)
+        return _start('sit', lambda stop: robot.sit())
+
+    @app.post('/api/power_on')
+    def post_power_on(request: Request):
+        _gate(request)
+        return _start('power_on', lambda stop: robot.power_on())
+
+    # --- tasks ---------------------------------------------------------------------
+
+    def _load() -> tasks.TaskFile:
+        try:
+            return tasks.load_tasks(tasks_path)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, f'cannot load {tasks_path}: {type(e).__name__}: {e}') from e
+
+    @app.get('/api/tasks')
+    def get_tasks():
+        with tasks_lock:
+            return _load().model_dump(mode='json')
+
+    @app.put('/api/tasks')
+    def put_tasks(tf: tasks.TaskFile):
+        with tasks_lock:
+            tasks.save_tasks(tasks_path, tf)
+        return {'ok': True, 'count': len(tf.tasks)}
+
+    @app.post('/api/tasks/capture')
+    def post_capture(req: CaptureReq):
+        st = _state()
+        hand = st['odom_T_hand']
+        mode, angle, warning = infer_constraint(hand.rot, st['odom_T_body'].rot.to_yaw())
+        p = np.array([hand.x, hand.y, hand.z]) + arm.gripper_axis(hand.rot) * req.object_offset_m
+        task = tasks.ArmTask(
+            name=req.name, target=tasks.from_odom(p, st['odom_T_flat_body'], st['ground_z_odom']),
+            constraint=tasks.ConstraintModel(mode=mode, angle_deg=round(angle, 1)),
+            clearance_m=req.clearance_m, object_offset_m=req.object_offset_m,
+            contact_n=req.contact_n, action=req.action, notes=req.notes)
+        with tasks_lock:
+            tf = _load()
+            if any(t.name == req.name for t in tf.tasks):
+                if not req.overwrite:
+                    raise HTTPException(409, f'task {req.name!r} already exists')
+                tf.tasks = [t for t in tf.tasks if t.name != req.name]
+            tf.tasks.append(task)
+            tasks.save_tasks(tasks_path, tf)
+        return {'task': task.model_dump(mode='json'), 'warning': warning}
+
+    @app.post('/api/tasks/{name}/run')
+    def post_run_task(name: str, request: Request):
+        _gate(request)
+        with tasks_lock:
+            task = next((t for t in _load().tasks if t.name == name), None)
+        if task is None:
+            raise HTTPException(404, f'no task {name!r}')
+        st = _state()
+        p = tasks.to_odom(task.target, st['odom_T_flat_body'], st['ground_z_odom'])
+        _reach_check(p, st)
+        c = arm.Constraint(task.constraint.mode, task.constraint.angle_deg)
+
+        def run(stop):
+            steps = {'move': _move(p, c, task.clearance_m, task.object_offset_m)}
+            if not steps['move'].get('ok'):
+                return {'ok': False, 'reason': steps['move'].get('reason'), 'steps': steps}
+            if task.action == 'pose' or stop.is_set():
+                return {'ok': not stop.is_set(), 'steps': steps}
+            bh = app.state.body_height
+            steps['contact'] = robot.contact_along_axis(
+                max_travel_m=task.clearance_m + OVERSHOOT_M, contact_n=task.contact_n,
+                body_height=bh, stop_event=stop)
+            if stop.is_set():
+                return {'ok': False, 'reason': 'stopped', 'steps': steps}
+            robot.set_gripper(True)
+            if stop.wait(GRIPPER_SETTLE_S):
+                return {'ok': False, 'reason': 'stopped', 'steps': steps}
+            robot.retract(RETRACT_M, body_height=bh)
+            if stop.is_set():
+                return {'ok': False, 'reason': 'stopped', 'steps': steps}
+            robot.stow(body_height=bh)
+            return {'ok': True, 'steps': steps}
+        return _start(f'task:{name}', run)
+
+    if STATIC_DIR.is_dir():
+        app.mount('/', StaticFiles(directory=str(STATIC_DIR), html=True), name='static')
+    return app
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('hostname', nargs='?', help='Spot IP (optional with --fake)')
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=8090)
+    parser.add_argument('--tasks', default='./arm_tasks.json')
+    parser.add_argument('--fake', action='store_true',
+                        help='no robot: fake session + synthetic floor/box world')
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    if args.fake:
+        from arm_studio.fake import FakeRobotIO, make_fake_session
+        session, robot = make_fake_session(), FakeRobotIO(delay_s=1.0)
+    else:
+        if not args.hostname:
+            parser.error('SPOT_IP is required unless --fake is given')
+        from arm_studio.robot_io import RobotIO
+        from utils import utils
+        from utils.live_session import LiveSession
+        spot = utils.connect(args.hostname, client_name='arm_studio')
+        session, robot = LiveSession(spot), RobotIO(spot)
+    session.start_watch(1.0)
+    import uvicorn
+    try:
+        uvicorn.run(create_app(session, robot, args.tasks), host=args.host, port=args.port)
+    finally:
+        session.shutdown()
+
+
+if __name__ == '__main__':
+    main()
