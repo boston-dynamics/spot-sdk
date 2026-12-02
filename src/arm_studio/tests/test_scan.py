@@ -96,3 +96,29 @@ def test_point_from_hand_pixel():
 
     p = scan.point_from_hand_pixel(R(), 6, 5)
     assert np.allclose(p, [0, 0, 3.0])
+
+
+def test_deproject_out_of_range():
+    d = np.full((480, 640), 1.0)
+    for u, v in [(-10, 240), (320, -10), (640, 240), (320, 480)]:
+        assert scan.deproject(d, u, v, 500, 500, 320, 240) is None
+
+
+class DupImageClient:
+    def get_image_from_sources(self, names, **kw):
+        return [depth_response(n) for n in names if n in ('frontleft_depth', 'hand_depth')]
+
+
+class DupRobot:
+    def ensure_client(self, name):
+        return DupImageClient()
+
+
+def test_grab_scan_combined_dedup_and_cap():
+    body = SE3Pose(0, 0, 0, SE3Pose.from_matrix(np.eye(4)).rot)
+    one, c1, _ = scan.grab_scan(DupRobot(), ['body'], body, 1.5)
+    both, c2, _ = scan.grab_scan(DupRobot(), ['body', 'hand'], body, 1.5)
+    assert c2['body'] > 0 and c2['hand'] > 0
+    assert len(both) == len(one)  # identical points across sources deduped
+    capped, _, _ = scan.grab_scan(DupRobot(), ['body', 'hand'], body, 1.5, cap=5)
+    assert len(capped) <= 5

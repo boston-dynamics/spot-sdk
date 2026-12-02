@@ -37,6 +37,8 @@ def crop_and_voxel(pts, center_xy, ground_z, *, radius=6.0, z_lo=-0.2, z_hi=2.0,
 def deproject(depth_m, u, v, fx, fy, cx, cy, win=5):
     """Camera-frame xyz of pixel (u, v) using the median of valid depths in a win x win window."""
     h, w = depth_m.shape[:2]
+    if not (0 <= u < w and 0 <= v < h):
+        return None
     r = win // 2
     patch = depth_m[max(0, v - r):min(h, v + r + 1), max(0, u - r):min(w, u + r + 1)]
     valid = patch[np.isfinite(patch) & (patch > 0)]
@@ -81,7 +83,7 @@ def _depth_points(robot, names):
     return np.vstack(out) if out else np.zeros((0, 3))
 
 
-def grab_scan(robot, sources, odom_T_body, ground_z_odom):
+def grab_scan(robot, sources, odom_T_body, ground_z_odom, cap=150_000):
     """Returns (points odom Nx3 float32, per-source counts, per-source errors)."""
     center = (odom_T_body.x, odom_T_body.y)
     chunks, counts, errors = [], {}, {}
@@ -92,13 +94,15 @@ def grab_scan(robot, sources, odom_T_body, ground_z_odom):
                 pts = _lidar_points(robot)
             else:
                 pts = _depth_points(robot, SOURCES[group])
-            pts = crop_and_voxel(pts, center, ground_z_odom)
+            pts = crop_and_voxel(pts, center, ground_z_odom, cap=cap)
             counts[group] = len(pts)
             chunks.append(pts)
         except Exception as e:  # one source failing must not sink the scan
             errors[group] = f'{type(e).__name__}: {e}'
     allp = np.vstack(chunks) if chunks else np.zeros((0, 3), np.float32)
-    return allp.astype(np.float32), counts, errors
+    # Dedup overlapping sources and enforce the cap on the combined cloud.
+    allp = crop_and_voxel(allp, center, ground_z_odom, cap=cap)
+    return allp, counts, errors
 
 
 def point_from_hand_pixel(robot, u, v):
@@ -107,7 +111,7 @@ def point_from_hand_pixel(robot, u, v):
     r = client.get_image_from_sources([HAND_COLOR_DEPTH])[0]
     intr = r.source.pinhole.intrinsics
     depth = _depth_image_data_to_numpy(r).astype(np.float64) / r.source.depth_scale
-    p = deproject(depth, int(u), int(v), intr.focal_length.x, intr.focal_length.y,
+    p = deproject(depth, int(round(u)), int(round(v)), intr.focal_length.x, intr.focal_length.y,
                   intr.principal_point.x, intr.principal_point.y)
     if p is None:
         return None
