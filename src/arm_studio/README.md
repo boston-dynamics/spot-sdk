@@ -18,12 +18,16 @@ PYTHONPATH=src python -m arm_studio.server $SPOT_IP --host 0.0.0.0 --port 8090 -
 
 | flag | default | meaning |
 |---|---|---|
-| `--host` | `127.0.0.1` | bind address; `0.0.0.0` is an explicit opt-in |
+| `--host` | `127.0.0.1` | bind address; `0.0.0.0` is an explicit opt-in (see the warning below) |
 | `--port` | `8090` | |
 | `--tasks` | `./arm_tasks.json` | saved task file (a missing file is an empty list) |
 | `--fake` | off | fake session and robot, `SPOT_IP` not needed |
 
 Install the dependencies with `pip install -r src/arm_studio/requirements.txt`.
+
+> **Warning: there is no authentication.** With `--host 0.0.0.0` any client on
+> the network can open the app, press Take control (or Take over) and move the
+> robot. Only bind to a non-loopback address on a network you trust.
 
 ## Modes
 
@@ -41,8 +45,12 @@ of the current pose) never need a lease.
 - Only the browser tab that took control can move the robot; other tabs stay
   read-only. If that tab went away, "Take over" (force) rotates the token.
 - Own e-stop is only offered when no other e-stop endpoint is checking in. It
-  stays registered until the server exits. On exit (Ctrl-C) the app does
-  settle-then-cut: the robot sits and motor power is cut.
+  stays registered until the server exits. On exit (Ctrl-C) the app stops any
+  running motion, returns the lease, then does settle-then-cut: the robot sits
+  and motor power is cut.
+- While the app is the e-stop, Settle then cut and Hard cut work from any tab
+  and without Control (after Release or a lost lease the app may be the only
+  e-stop). Allow (re-enable after a cut) needs Control.
 
 ## Typical workflow
 
@@ -62,10 +70,12 @@ Jog buttons nudge the hand by 1, 2 or 5 cm (angle 5 degrees per step).
 | key | action |
 |---|---|
 | `Space` | STOP (once per press, not on auto-repeat; ignored while typing in a text field) |
-| `W` / `S` | hand +x forward / back |
-| `A` / `D` | hand +y left / right |
-| `R` / `F` | hand up / down |
-| `Q` / `E` | rotate -angle / +angle |
+| `W` / `S` | hand forward / back (body heading, gravity-aligned `flat_body` x) |
+| `A` / `D` | hand left / right (`flat_body` y) |
+| `R` / `F` | hand up / down (`flat_body` z) |
+| `Q` / `E` | rotate the hand about vertical by -angle / +angle |
+
+Jog steps are in the gravity-aligned body frame, not along the hand's own axes.
 
 Jog keys need Control, do one jog per press (holding does not stream), and are
 ignored while an input, select or textarea has focus or Ctrl/Alt/Meta is held.
@@ -76,12 +86,19 @@ ignored while an input, select or textarea has focus or Ctrl/Alt/Meta is held.
   is always accepted. In Observe it only cancels any running motion; use the
   tablet to stop the robot.
 - Motion needs Control, the tab's token, no e-stop, and no motion already running
-  (one at a time).
+  (one at a time). STOP is honoured from the first moment of a Move or task run
+  (including the stand/crouch wait), and a STOP pressed while a request is being
+  checked cancels that request too.
 - A sitting robot (body origin under 0.30 m above ground) refuses arm motions;
   use Stand first.
 - Targets must be within 0.95 m horizontally of the body origin and at least
   0.03 m above the ground.
-- Body height for arm commands follows the live body height, so crouching works.
+- Contact needs the hand top-down or sideways, travels at most 0.25 m, and its
+  end point must pass the same reach check (it is kept 0.03 m above the ground).
+- Body height for arm commands (Move, Contact, Jog, Stow, tasks) follows the live
+  body height, so crouching works. Move still crouches to -0.15 for targets
+  lower than 0.30 m. Stand height is limited to -0.2 .. 0.2 m.
+- Sit with the arm out stows it first (and does not sit if the stow fails).
 - Own e-stop cuts motor power when the server exits.
 
 ## Task file
@@ -124,7 +141,7 @@ conversion to odom happens at run time from the live body pose and ground height
 ## Tests
 
 ```bash
-PYTHONPATH=src python -m pytest -q src/arm_studio/tests src/utils/tests
+PYTHONPATH=src python -m pytest -q src/arm_studio/tests src/utils/tests src/spot_deliver/tests
 ```
 
 ## Tuning
