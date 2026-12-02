@@ -1,0 +1,288 @@
+"""Shared arm layer: gripper orientation constraints and arm motion primitives.
+
+Pure math (orientation_quat, hover_and_final, reach_problem, ...) is unit tested.
+Robot-side functions mirror the robot-tested patterns from spot_deliver.place.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import math
+import time
+from typing import Optional
+
+import numpy as np
+from bosdyn.client import frame_helpers
+from bosdyn.client.math_helpers import Quat, SE3Pose
+from bosdyn.client.robot_command import (RobotCommandBuilder, RobotCommandClient,
+                                         block_until_arm_arrives)
+from bosdyn.client.robot_state import RobotStateClient
+
+LOG = logging.getLogger(__name__)
+
+FLAT_BODY = frame_helpers.GRAV_ALIGNED_BODY_FRAME_NAME
+ODOM = frame_helpers.ODOM_FRAME_NAME
+
+MODES = ('top_down', 'sideways')
+MIN_HAND_ABOVE_GROUND_M = 0.03   # hard floor for the hand frame origin
+MAX_REACH_M = 0.95
+CROUCH_BELOW_M = 0.3             # targets lower than this -> crouch
+CROUCH_BODY_HEIGHT_M = -0.15
+
+JOG_MAX_M = 0.05
+JOG_MAX_DEG = 10.0
+
+
+@dataclasses.dataclass(frozen=True)
+class Constraint:
+    mode: str
+    angle_deg: float = 0.0
+
+
+# --- Pure helpers (unit tested) ----------------------------------------------
+
+def ground_z_in_flat_body(robot_state) -> float:
+    """Ground height in `flat_body`, from the mean z of the feet.
+
+    Falls back to the ground-plane-estimate frame (`gpe`) if foot state is missing.
+    """
+    snap = robot_state.kinematic_state.transforms_snapshot
+    fb_T_body = frame_helpers.get_a_tform_b(snap, FLAT_BODY, frame_helpers.BODY_FRAME_NAME)
+    feet = list(robot_state.foot_state)
+    if fb_T_body is not None and feet:
+        zs = [fb_T_body.transform_point(f.foot_position_rt_body.x,
+                                        f.foot_position_rt_body.y,
+                                        f.foot_position_rt_body.z)[2] for f in feet]
+        return sum(zs) / len(zs)
+    fb_T_gpe = frame_helpers.get_a_tform_b(snap, FLAT_BODY, frame_helpers.GROUND_PLANE_FRAME_NAME)
+    if fb_T_gpe is not None:
+        return fb_T_gpe.z
+    raise RuntimeError('Cannot estimate ground height: no foot state and no gpe frame.')
+
+
+def force_delta(force, baseline) -> float:
+    return math.sqrt((force.x - baseline[0]) ** 2 + (force.y - baseline[1]) ** 2 +
+                     (force.z - baseline[2]) ** 2)
+
+
+def _wrap_deg(a: float) -> float:
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def orientation_quat(c: Constraint, body_yaw: float) -> Quat:
+    """World (odom) frame hand rotation for a constraint.
+
+    top_down: hand +x = world -z; angle_deg = jaw rotation about world z relative to
+    body yaw (0 = jaws open left/right). sideways: hand +x horizontal at yaw
+    body_yaw + angle_deg, roll 0.
+    """
+    if c.mode not in MODES:
+        raise ValueError(f'unknown mode {c.mode!r}; expected one of {MODES}')
+    yaw = Quat.from_yaw(body_yaw + math.radians(c.angle_deg))
+    if c.mode == 'top_down':
+        return yaw * Quat.from_pitch(math.pi / 2)
+    return yaw
+
+
+def gripper_axis(q: Quat) -> np.ndarray:
+    """Hand +x expressed in the parent frame (unit vector)."""
+    return np.array(q.to_matrix()[:, 0], dtype=float)
+
+
+def hover_and_final(p: np.ndarray, q: Quat, clearance_m: float,
+                    object_offset_m: float) -> tuple[np.ndarray, np.ndarray]:
+    """final = p - axis*object_offset ; hover = final - axis*clearance."""
+    axis = gripper_axis(q)
+    p = np.asarray(p, dtype=float)
+    final = p - axis * object_offset_m
+    hover = final - axis * clearance_m
+    return hover, final
+
+
+def reach_problem(p_odom, odom_T_body: SE3Pose, ground_z_odom: float) -> Optional[str]:
+    """None if the target is reachable, else a human-readable reason."""
+    p = np.asarray(p_odom, dtype=float)
+    if p[2] - ground_z_odom < MIN_HAND_ABOVE_GROUND_M:
+        return (f'target is {p[2] - ground_z_odom:.2f} m above ground; hand must stay '
+                f'at least {MIN_HAND_ABOVE_GROUND_M:.2f} m above the ground')
+    pb = odom_T_body.inverse().transform_point(float(p[0]), float(p[1]), float(p[2]))
+    dist = float(np.linalg.norm(pb))
+    if dist > MAX_REACH_M:
+        return f'target is {dist:.2f} m from the body; max reach is {MAX_REACH_M:.2f} m'
+    return None
+
+
+def classify_orientation(q: Quat, body_yaw: float, tol_deg: float = 15) -> tuple[str, float]:
+    """('top_down'|'sideways'|'other', angle_deg) -- inverse of orientation_quat."""
+    m = q.to_matrix()
+    axis = m[:, 0]
+    tol = math.radians(tol_deg)
+    if axis[2] < -math.cos(tol):
+        hand_y = m[:, 1]
+        psi = math.atan2(-hand_y[0], hand_y[1])
+        return 'top_down', _wrap_deg(math.degrees(psi - body_yaw))
+    if abs(axis[2]) < math.sin(tol):
+        psi = math.atan2(axis[1], axis[0])
+        return 'sideways', _wrap_deg(math.degrees(psi - body_yaw))
+    return 'other', 0.0
+
+
+def move_duration(dist_m: float) -> float:
+    return max(1.5, dist_m / 0.25)
+
+
+# --- Robot-side ---------------------------------------------------------------
+
+def _clients(robot):
+    return (robot.ensure_client(RobotCommandClient.default_service_name),
+            robot.ensure_client(RobotStateClient.default_service_name))
+
+
+def stand_cmd_for(target_height_above_ground: Optional[float], current_body_height: float = 0.0):
+    """Synchro stand command; crouches when the target is low."""
+    if target_height_above_ground is not None and target_height_above_ground < CROUCH_BELOW_M:
+        h = CROUCH_BODY_HEIGHT_M
+    else:
+        h = current_body_height
+    return RobotCommandBuilder.synchro_stand_command(body_height=h)
+
+
+def _force_baseline(state_client, samples: int = 10) -> tuple[float, float, float]:
+    acc = [0.0, 0.0, 0.0]
+    for _ in range(samples):
+        f = state_client.get_robot_state().manipulator_state.estimated_end_effector_force_in_hand
+        acc[0] += f.x
+        acc[1] += f.y
+        acc[2] += f.z
+        time.sleep(0.05)
+    return (acc[0] / samples, acc[1] / samples, acc[2] / samples)
+
+
+def _send_hand(cmd_client, odom_T_hand: SE3Pose, body_height: float, seconds: float,
+               gripper_open: Optional[bool]):
+    cmds = [RobotCommandBuilder.synchro_stand_command(body_height=body_height),
+            RobotCommandBuilder.arm_pose_command_from_pose(
+                odom_T_hand.to_proto(), ODOM, seconds=seconds)]
+    if gripper_open is True:
+        cmds.append(RobotCommandBuilder.claw_gripper_open_command())
+    elif gripper_open is False:
+        cmds.append(RobotCommandBuilder.claw_gripper_close_command())
+    return cmd_client.robot_command(RobotCommandBuilder.build_synchro_command(*cmds))
+
+
+def move_hand(robot, odom_T_hand: SE3Pose, *, body_height: float, seconds: float,
+              gripper_open: Optional[bool] = None, wait: bool = True) -> bool:
+    """Command the hand to a pose in odom. Returns arrival (True if wait=False)."""
+    cmd_client, _ = _clients(robot)
+    cmd_id = _send_hand(cmd_client, odom_T_hand, body_height, seconds, gripper_open)
+    if not wait:
+        return True
+    return bool(block_until_arm_arrives(cmd_client, cmd_id, timeout_sec=seconds + 3.0))
+
+
+def _hand_in_odom(state) -> SE3Pose:
+    return frame_helpers.get_a_tform_b(
+        state.kinematic_state.transforms_snapshot, ODOM, frame_helpers.HAND_FRAME_NAME)
+
+
+def move_to_target(robot, p_odom, c: Constraint, *, clearance_m: float = 0.10,
+                   object_offset_m: float = 0.05) -> dict:
+    """Move to the hover pose above/before the target. Ends at hover."""
+    cmd_client, state_client = _clients(robot)
+    p = np.asarray(p_odom, dtype=float)
+    state = state_client.get_robot_state()
+    snap = state.kinematic_state.transforms_snapshot
+    odom_T_fb = frame_helpers.get_a_tform_b(snap, ODOM, FLAT_BODY)
+    ground_odom = odom_T_fb.transform_point(0.0, 0.0, ground_z_in_flat_body(state))[2]
+    height = float(p[2] - ground_odom)
+    body_height = CROUCH_BODY_HEIGHT_M if height < CROUCH_BELOW_M else 0.0
+
+    cmd_client.robot_command(stand_cmd_for(height))
+    time.sleep(1.5)
+    state = state_client.get_robot_state()
+    snap = state.kinematic_state.transforms_snapshot
+    odom_T_body = frame_helpers.get_a_tform_b(snap, ODOM, frame_helpers.BODY_FRAME_NAME)
+    odom_T_fb = frame_helpers.get_a_tform_b(snap, ODOM, FLAT_BODY)
+    ground_odom = odom_T_fb.transform_point(0.0, 0.0, ground_z_in_flat_body(state))[2]
+
+    problem = reach_problem(p, odom_T_body, ground_odom)
+    if problem:
+        return {'ok': False, 'reason': problem}
+    q = orientation_quat(c, odom_T_body.rot.to_yaw())
+    hover, final = hover_and_final(p, q, clearance_m, object_offset_m)
+    cur = _hand_in_odom(state)
+    dist = float(np.linalg.norm(hover - np.array([cur.x, cur.y, cur.z])))
+    arrived = move_hand(robot, SE3Pose(hover[0], hover[1], hover[2], q), body_height=body_height,
+                        seconds=move_duration(dist))
+    return {'ok': bool(arrived), 'reason': None if arrived else 'arm did not arrive at hover',
+            'hover': hover.tolist(), 'final': final.tolist(), 'body_height': body_height}
+
+
+def contact_along_axis(robot, *, max_travel_m: float, contact_n: float = 8.0,
+                       speed_mps: float = 0.04, body_height: float = 0.0,
+                       stop_event=None) -> dict:
+    """Advance the hand along its +x axis until force contact or max travel."""
+    cmd_client, state_client = _clients(robot)
+    baseline = _force_baseline(state_client)
+    LOG.info('force baseline (hand frame): %s', tuple(round(v, 2) for v in baseline))
+
+    state = state_client.get_robot_state()
+    snap = state.kinematic_state.transforms_snapshot
+    start = _hand_in_odom(state)
+    odom_T_fb = frame_helpers.get_a_tform_b(snap, ODOM, FLAT_BODY)
+    ground_odom = odom_T_fb.transform_point(0.0, 0.0, ground_z_in_flat_body(state))[2]
+    axis = gripper_axis(start.rot)
+    start_p = np.array([start.x, start.y, start.z])
+    end_p = start_p + axis * max_travel_m
+    end_p[2] = max(end_p[2], ground_odom + MIN_HAND_ABOVE_GROUND_M)
+    travel = float(np.linalg.norm(end_p - start_p))
+    seconds = max(1.0, travel / speed_mps)
+    cmd_id = _send_hand(cmd_client, SE3Pose(end_p[0], end_p[1], end_p[2], start.rot),
+                        body_height, seconds, None)
+
+    contact, max_delta = False, 0.0
+    deadline = time.time() + seconds + 2.0
+    while time.time() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            break
+        st = state_client.get_robot_state()
+        d = force_delta(st.manipulator_state.estimated_end_effector_force_in_hand, baseline)
+        max_delta = max(max_delta, d)
+        if d > contact_n:
+            contact = True
+            break
+        fb = cmd_client.robot_command_feedback(cmd_id)
+        cart = fb.feedback.synchronized_feedback.arm_command_feedback.arm_cartesian_feedback
+        if cart.status in (cart.STATUS_TRAJECTORY_COMPLETE, cart.STATUS_TRAJECTORY_STALLED,
+                           cart.STATUS_TRAJECTORY_CANCELLED):
+            break
+        time.sleep(0.05)
+
+    now = _hand_in_odom(state_client.get_robot_state())
+    # Hold at the current pose (stops the descent / ends a stopped motion).
+    _send_hand(cmd_client, now, body_height, 0.5, None)
+    moved = float(np.linalg.norm(np.array([now.x, now.y, now.z]) - start_p))
+    return {'contact': contact, 'max_force_delta_n': max_delta, 'travel_m': moved}
+
+
+def jog(robot, dx: float = 0.0, dy: float = 0.0, dz: float = 0.0, dangle_deg: float = 0.0, *,
+        body_height: float = 0.0) -> None:
+    """Nudge the hand by flat_body deltas (clamped to 0.05 m / 10 deg); angle about world z."""
+    cmd_client, state_client = _clients(robot)
+    clamp = lambda v, m: max(-m, min(m, v))  # noqa: E731
+    dx, dy, dz = (clamp(v, JOG_MAX_M) for v in (dx, dy, dz))
+    dangle = math.radians(clamp(dangle_deg, JOG_MAX_DEG))
+    snap = state_client.get_robot_state().kinematic_state.transforms_snapshot
+    odom_T_fb = frame_helpers.get_a_tform_b(snap, ODOM, FLAT_BODY)
+    fb_T_hand = frame_helpers.get_a_tform_b(snap, FLAT_BODY, frame_helpers.HAND_FRAME_NAME)
+    fb_T_new = SE3Pose(fb_T_hand.x + dx, fb_T_hand.y + dy, fb_T_hand.z + dz,
+                       Quat.from_yaw(dangle) * fb_T_hand.rot)
+    _send_hand(cmd_client, odom_T_fb * fb_T_new, body_height, 0.6, None)
+
+
+def set_gripper(robot, open_: bool) -> None:
+    cmd_client, _ = _clients(robot)
+    cmd = (RobotCommandBuilder.claw_gripper_open_command() if open_
+           else RobotCommandBuilder.claw_gripper_close_command())
+    cmd_client.robot_command(cmd)

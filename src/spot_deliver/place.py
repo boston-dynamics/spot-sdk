@@ -24,6 +24,9 @@ from bosdyn.client.robot_command import (RobotCommandBuilder, RobotCommandClient
                                          block_until_arm_arrives)
 from bosdyn.client.robot_state import RobotStateClient
 
+from utils import arm
+from utils.arm import force_delta, ground_z_in_flat_body  # noqa: F401  (re-exported)
+
 LOG = logging.getLogger(__name__)
 
 FLAT_BODY = frame_helpers.GRAV_ALIGNED_BODY_FRAME_NAME
@@ -32,8 +35,8 @@ ODOM = frame_helpers.ODOM_FRAME_NAME
 # Gripper pointing straight down: +90 deg pitch about y maps hand +x to world -z.
 GRIPPER_DOWN = Quat(w=math.cos(math.pi / 4), x=0.0, y=math.sin(math.pi / 4), z=0.0)
 
-FLOOR_BODY_HEIGHT_M = -0.15      # crouch so the arm can reach the floor
-MIN_HAND_ABOVE_GROUND_M = 0.03   # hard floor for the hand frame origin
+FLOOR_BODY_HEIGHT_M = arm.CROUCH_BODY_HEIGHT_M  # crouch so the arm can reach the floor
+MIN_HAND_ABOVE_GROUND_M = arm.MIN_HAND_ABOVE_GROUND_M  # hard floor for the hand frame origin
 DESCENT_SPEED_MPS = 0.04
 
 
@@ -50,25 +53,6 @@ class PlaceParams:
 
 # --- Pure helpers (unit tested) ----------------------------------------------
 
-def ground_z_in_flat_body(robot_state) -> float:
-    """Ground height in `flat_body`, from the mean z of the feet.
-
-    Falls back to the ground-plane-estimate frame (`gpe`) if foot state is missing.
-    """
-    snap = robot_state.kinematic_state.transforms_snapshot
-    fb_T_body = frame_helpers.get_a_tform_b(snap, FLAT_BODY, frame_helpers.BODY_FRAME_NAME)
-    feet = list(robot_state.foot_state)
-    if fb_T_body is not None and feet:
-        zs = [fb_T_body.transform_point(f.foot_position_rt_body.x,
-                                        f.foot_position_rt_body.y,
-                                        f.foot_position_rt_body.z)[2] for f in feet]
-        return sum(zs) / len(zs)
-    fb_T_gpe = frame_helpers.get_a_tform_b(snap, FLAT_BODY, frame_helpers.GROUND_PLANE_FRAME_NAME)
-    if fb_T_gpe is not None:
-        return fb_T_gpe.z
-    raise RuntimeError('Cannot estimate ground height: no foot state and no gpe frame.')
-
-
 def descent_heights(ground_z: float, p: PlaceParams) -> tuple[float, float]:
     """(z_start, z_end) for the hand frame in `flat_body`."""
     nominal = ground_z + p.surface_height_m + p.object_offset_m
@@ -81,38 +65,10 @@ def hand_pose_flat_body(reach_m: float, z: float) -> SE3Pose:
     return SE3Pose(reach_m, 0.0, z, GRIPPER_DOWN)
 
 
-def force_delta(force, baseline: tuple[float, float, float]) -> float:
-    return math.sqrt((force.x - baseline[0]) ** 2 + (force.y - baseline[1]) ** 2 +
-                     (force.z - baseline[2]) ** 2)
-
-
 # --- Robot-side ---------------------------------------------------------------
 
 def _clients(robot):
-    return (robot.ensure_client(RobotCommandClient.default_service_name),
-            robot.ensure_client(RobotStateClient.default_service_name))
-
-
-def _force_baseline(state_client, samples: int = 10) -> tuple[float, float, float]:
-    acc = [0.0, 0.0, 0.0]
-    for _ in range(samples):
-        f = state_client.get_robot_state().manipulator_state.estimated_end_effector_force_in_hand
-        acc[0] += f.x
-        acc[1] += f.y
-        acc[2] += f.z
-        time.sleep(0.05)
-    return (acc[0] / samples, acc[1] / samples, acc[2] / samples)
-
-
-def _move_hand(cmd_client, odom_T_hand: SE3Pose, stand_cmd, seconds: float,
-               gripper_open: Optional[bool] = None):
-    cmds = [stand_cmd, RobotCommandBuilder.arm_pose_command_from_pose(
-        odom_T_hand.to_proto(), ODOM, seconds=seconds)]
-    if gripper_open is True:
-        cmds.append(RobotCommandBuilder.claw_gripper_open_command())
-    elif gripper_open is False:
-        cmds.append(RobotCommandBuilder.claw_gripper_close_command())
-    return cmd_client.robot_command(RobotCommandBuilder.build_synchro_command(*cmds))
+    return arm._clients(robot)
 
 
 def load_object(robot, *, prompt: bool = True) -> bool:
@@ -145,8 +101,8 @@ def place_object(robot, p: PlaceParams, *, release: bool = True) -> dict:
     """
     cmd_client, state_client = _clients(robot)
     floor = p.surface_height_m < 0.3
-    stand_cmd = RobotCommandBuilder.synchro_stand_command(
-        body_height=FLOOR_BODY_HEIGHT_M if floor else 0.0)
+    body_height = FLOOR_BODY_HEIGHT_M if floor else 0.0
+    stand_cmd = arm.stand_cmd_for(p.surface_height_m)
     cmd_client.robot_command(stand_cmd)
     time.sleep(1.5)
 
@@ -159,32 +115,14 @@ def place_object(robot, p: PlaceParams, *, release: bool = True) -> dict:
              ground_z, z_start, z_end)
 
     # 1. Above the surface, gripper down. Keep it closed on the object.
-    cmd_id = _move_hand(cmd_client, odom_T_fb * hand_pose_flat_body(p.reach_m, z_start),
-                        stand_cmd, seconds=3.0, gripper_open=False)
-    if not block_until_arm_arrives(cmd_client, cmd_id, timeout_sec=8):
+    if not arm.move_hand(robot, odom_T_fb * hand_pose_flat_body(p.reach_m, z_start),
+                         body_height=body_height, seconds=3.0, gripper_open=False):
         raise RuntimeError('Arm could not reach the pre-place pose (out of reach?).')
 
     # 2. Slow descent with contact detection.
-    baseline = _force_baseline(state_client)
-    LOG.info('force baseline (hand frame): %s', tuple(round(v, 2) for v in baseline))
-    descent_s = max(1.0, (z_start - z_end) / DESCENT_SPEED_MPS)
-    cmd_id = _move_hand(cmd_client, odom_T_fb * hand_pose_flat_body(p.reach_m, z_end),
-                        stand_cmd, seconds=descent_s, gripper_open=False)
-    contact, max_delta = False, 0.0
-    deadline = time.time() + descent_s + 2.0
-    while time.time() < deadline:
-        st = state_client.get_robot_state()
-        d = force_delta(st.manipulator_state.estimated_end_effector_force_in_hand, baseline)
-        max_delta = max(max_delta, d)
-        if d > p.contact_n:
-            contact = True
-            break
-        fb = cmd_client.robot_command_feedback(cmd_id)
-        cart = fb.feedback.synchronized_feedback.arm_command_feedback.arm_cartesian_feedback
-        if cart.status in (cart.STATUS_TRAJECTORY_COMPLETE, cart.STATUS_TRAJECTORY_STALLED,
-                           cart.STATUS_TRAJECTORY_CANCELLED):
-            break
-        time.sleep(0.05)
+    res = arm.contact_along_axis(robot, max_travel_m=z_start - z_end, contact_n=p.contact_n,
+                                 speed_mps=DESCENT_SPEED_MPS, body_height=body_height)
+    contact, max_delta = res['contact'], res['max_force_delta_n']
 
     st = state_client.get_robot_state()
     snap = st.kinematic_state.transforms_snapshot
@@ -198,13 +136,12 @@ def place_object(robot, p: PlaceParams, *, release: bool = True) -> dict:
                     max_delta, height_est)
 
     # 3. Hold where we are, open (or not), retract straight up, stow.
-    _move_hand(cmd_client, odom_T_hand_now, stand_cmd, seconds=0.5,
-               gripper_open=True if release else False)
+    arm.move_hand(robot, odom_T_hand_now, body_height=body_height, seconds=0.5,
+                  gripper_open=True if release else False, wait=False)
     time.sleep(1.2)
     up = SE3Pose(odom_T_hand_now.x, odom_T_hand_now.y, odom_T_hand_now.z + p.retract_m,
                  odom_T_hand_now.rot)
-    cmd_id = _move_hand(cmd_client, up, stand_cmd, seconds=1.5)
-    block_until_arm_arrives(cmd_client, cmd_id, timeout_sec=4)
+    arm.move_hand(robot, up, body_height=body_height, seconds=1.5)
 
     if release:
         cmd_id = cmd_client.robot_command(RobotCommandBuilder.arm_stow_command(
