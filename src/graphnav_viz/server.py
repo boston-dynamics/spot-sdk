@@ -271,26 +271,19 @@ def create_app(cfg: AppConfig, session: RobotSession | None = None) -> FastAPI:
         s = _require_session()
         if s.uploaded_graph != name:
             raise HTTPException(409, f'graph {name!r} is not uploaded; upload first.')
-        from bosdyn.api.graph_nav import graph_nav_pb2, nav_pb2
+        from bosdyn.api.graph_nav import graph_nav_pb2
+        from utils import utils
         with s._lock:
             try:
-                # Use the full-response variant so we can surface the proto
-                # status name (e.g. STATUS_FAILED when no fiducial is visible)
-                # back to the UI. The default set_localization() raises a
-                # typed error and discards the response.
-                resp = s.graph_nav.set_localization_full_response(
-                    initial_guess_localization=nav_pb2.Localization(),
-                    fiducial_init=graph_nav_pb2.SetLocalizationRequest.FIDUCIAL_INIT_NEAREST,
-                )
+                resp = utils.localize_fiducial_nearest(s.robot)
+            except RuntimeError as e:
+                LOG.warning('localize failed: %s', e)
+                raise HTTPException(502, str(e)) from e
             except Exception as e:  # noqa: BLE001
                 LOG.exception('set_localization raised')
                 raise HTTPException(
                     502, f'set_localization raised {type(e).__name__}: {e}') from e
         status_name = graph_nav_pb2.SetLocalizationResponse.Status.Name(resp.status)
-        if resp.status != graph_nav_pb2.SetLocalizationResponse.STATUS_OK:
-            LOG.warning('localize failed: %s', status_name)
-            raise HTTPException(502, f'set_localization: {status_name}'
-                                     f' (robot must see a fiducial recorded in this graph)')
         return {'ok': True, 'waypoint_id': resp.waypoint_id, 'status': status_name}
 
     def _run_nav_worker(s: RobotSession, destination_id: str) -> None:

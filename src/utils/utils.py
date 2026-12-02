@@ -231,3 +231,24 @@ def navigate_to_waypoint(robot, waypoint: str, *, timeout_sec: float = 120.0) ->
                  graph_nav_pb2.NavigationFeedbackResponse.STATUS_COMMAND_OVERRIDDEN):
             raise RuntimeError(f'GraphNav failed with status {s}')
     raise TimeoutError(f'GraphNav to {waypoint!r} did not arrive within {timeout_sec}s')
+
+
+def localize_fiducial_nearest(robot):
+    """Localize GraphNav on the uploaded graph using the nearest visible fiducial.
+
+    Returns the SetLocalizationResponse on success; raises RuntimeError with the
+    proto status name (e.g. STATUS_FAILED when no recorded fiducial is in view).
+    """
+    from bosdyn.api.graph_nav import nav_pb2
+    client: GraphNavClient = robot.ensure_client(GraphNavClient.default_service_name)
+    # The full-response variant keeps the status instead of raising a typed
+    # error that discards it.
+    resp = client.set_localization_full_response(
+        initial_guess_localization=nav_pb2.Localization(),
+        fiducial_init=graph_nav_pb2.SetLocalizationRequest.FIDUCIAL_INIT_NEAREST,
+    )
+    if resp.status != graph_nav_pb2.SetLocalizationResponse.STATUS_OK:
+        status_name = graph_nav_pb2.SetLocalizationResponse.Status.Name(resp.status)
+        raise RuntimeError(f'set_localization: {status_name} '
+                           f'(robot must see a fiducial recorded in this graph)')
+    return resp
