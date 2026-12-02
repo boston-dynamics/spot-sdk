@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
-import { MAX_REACH_M, shoulderOdom } from './orient.js';
+import { MAX_REACH_M, MAX_WALK_M, shoulderOdom } from './orient.js';
 
 // Simple Spot model (metres, body frame: x forward, y left, z up). Legs are bent to the
 // live foot positions with two-segment geometry; the arm is drawn shoulder -> elbow -> hand.
@@ -51,10 +51,13 @@ function setPose(obj, x, y, z, q) {
 }
 
 export class Scene3D {
-  constructor(container, { onPick, onDraftMove } = {}) {
+  constructor(container, { onPick, onDraftMove, onGoal } = {}) {
     this.container = container;
     this.onPick = onPick;
     this.onDraftMove = onDraftMove;
+    this.onGoal = onGoal;
+    this.goalArmed = false;
+    this._goalStart = null;
     this.groundZ = 0;
     this.fitted = false;
 
@@ -101,6 +104,9 @@ export class Scene3D {
       this._gizmoDragged = this.drag.axis !== null;   // pressing a handle is never a pick
     });
     el.addEventListener('click', e => this._onClick(e));
+    el.addEventListener('pointerdown', e => this._goalDown(e));
+    el.addEventListener('pointermove', e => this._goalMove(e));
+    el.addEventListener('pointerup', e => this._goalUp(e));
     this._tick();
   }
 
@@ -193,6 +199,28 @@ export class Scene3D {
     this.ghost.visible = false;
     this.scene.add(this.ghost);
 
+    // Walk goal: see-through body at the goal + heading arrow; walk range ring.
+    this.goalGhost = new THREE.Group();
+    const gb = new THREE.Mesh(new THREE.BoxGeometry(...BODY_SIZE),
+      new THREE.MeshBasicMaterial({ color: 0x90cdf4, transparent: true, opacity: 0.25, depthWrite: false }));
+    const ge = new THREE.LineSegments(new THREE.EdgesGeometry(gb.geometry),
+      new THREE.LineBasicMaterial({ color: 0x90cdf4 }));
+    this.goalArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 0),
+      0.8, 0x90cdf4, 0.18, 0.12);
+    this.goalGhost.add(gb, ge, this.goalArrow);
+    this.goalGhost.visible = false;
+    this.scene.add(this.goalGhost);
+    const wpts = [];
+    for (let i = 0; i < 128; i++) {
+      const a = (i / 128) * Math.PI * 2;
+      wpts.push(new THREE.Vector3(MAX_WALK_M * Math.cos(a), MAX_WALK_M * Math.sin(a), 0));
+    }
+    this.walkRing = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(wpts),
+      new THREE.LineDashedMaterial({ color: 0x90cdf4, dashSize: 0.1, gapSize: 0.08 }));
+    this.walkRing.computeLineDistances();
+    this.walkRing.visible = false;
+    this.scene.add(this.walkRing);
+
     // Hover point (clearance back along the gripper axis) + line to the final pose.
     this.hover = new THREE.Mesh(new THREE.SphereGeometry(0.02, 12, 8),
       new THREE.MeshBasicMaterial({ color: 0x90cdf4, transparent: true, opacity: 0.4 }));
@@ -224,6 +252,8 @@ export class Scene3D {
     setPose(this.hand, h.x, h.y, h.z, h);
     this.hand.visible = true;
     this._updateSpot(st);
+    this.bodyPose = b;
+    this.walkRing.position.set(b.x, b.y, this.groundZ + 0.01);
     if (!this.fitted) {
       this.fitted = true;
       const c = Math.cos(b.yaw), s = Math.sin(b.yaw);
@@ -316,6 +346,63 @@ export class Scene3D {
     this.hover.position.set(hover[0], hover[1], hover[2]);
     this.hoverLine.geometry.setFromPoints([new THREE.Vector3(...hover), new THREE.Vector3(...final)]);
     this.hoverLine.computeLineDistances();
+  }
+
+  // --- walk goal (press on the floor = position, drag = heading) -----------------
+  armGoal(on) {
+    this.goalArmed = on;
+    this._goalStart = null;
+    this.controls.enabled = !on;          // the press-drag sets the goal instead of orbiting
+    this.walkRing.visible = on || this.goalGhost.visible;
+    this.renderer.domElement.style.cursor = on ? 'crosshair' : '';
+  }
+
+  // g: {x, y, yaw} in odom, or null.
+  setGoal(g) {
+    this.goalGhost.visible = !!g;
+    this.walkRing.visible = !!g || this.goalArmed;
+    if (!g) return;
+    this.goalGhost.position.set(g.x, g.y, this.groundZ + 0.515);
+    this.goalGhost.rotation.set(0, 0, g.yaw);
+  }
+
+  _floorHit(e) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1,
+                                  -(((e.clientY - rect.top) / rect.height) * 2 - 1));
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -this.groundZ);
+    return this.raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+  }
+
+  _goalDown(e) {
+    if (!this.goalArmed || e.button !== 0) return;
+    const p = this._floorHit(e);
+    if (!p) return;
+    this._goalStart = p;
+    this._gizmoDragged = true;            // this press is not a cloud pick
+    this.renderer.domElement.setPointerCapture(e.pointerId);
+    const yaw = this.bodyPose ? this.bodyPose.yaw : 0;
+    this._goal = { x: p.x, y: p.y, yaw };
+    this.setGoal(this._goal);
+  }
+
+  _goalMove(e) {
+    if (!this._goalStart) return;
+    const p = this._floorHit(e);
+    if (!p) return;
+    const dx = p.x - this._goalStart.x, dy = p.y - this._goalStart.y;
+    if (Math.hypot(dx, dy) < 0.05) return;  // tiny drag: keep the current heading
+    this._goal.yaw = Math.atan2(dy, dx);
+    this.setGoal(this._goal);
+  }
+
+  _goalUp(e) {
+    if (!this._goalStart) return;
+    this._goalStart = null;
+    this.renderer.domElement.releasePointerCapture(e.pointerId);
+    this.armGoal(false);
+    if (this.onGoal) this.onGoal({ ...this._goal });
   }
 
   _resize() {

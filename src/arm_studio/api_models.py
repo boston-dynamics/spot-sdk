@@ -43,6 +43,12 @@ class StandReq(BaseModel):
     height: float = Field(0.0, ge=-0.2, le=0.2)   # lower than -0.2 reads as sitting
 
 
+class WalkReq(BaseModel):
+    x: float          # goal in odom (m)
+    y: float
+    yaw: float        # goal heading in odom (rad)
+
+
 class PixelReq(BaseModel):
     u: float
     v: float

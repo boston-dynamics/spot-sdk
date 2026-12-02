@@ -546,3 +546,66 @@ def test_shutdown_stops_busy_motion_before_session_shutdown(env):
     assert app.state.session.mode == 'observe'
     robot.release_gate()
     wait(app)
+
+
+# --- walk -----------------------------------------------------------------------------
+
+def test_walk_needs_control(env):
+    client, _, robot, _ = env
+    r = client.post('/api/body/walk', json={'x': 1.0, 'y': 0.0, 'yaw': 0.0})
+    assert r.status_code == 409
+    assert 'walk_to' not in names(robot)
+
+
+def test_walk_needs_power_and_standing(env):
+    client, _, robot, _ = env
+    hdr = take(client)
+    r = client.post('/api/body/walk', json={'x': 1.0, 'y': 0.0, 'yaw': 0.0}, headers=hdr)
+    assert r.status_code == 409 and 'Power on' in r.json()['detail']
+    robot.powered_on = True
+    robot.sit()
+    r = client.post('/api/body/walk', json={'x': 1.0, 'y': 0.0, 'yaw': 0.0}, headers=hdr)
+    assert r.status_code == 409 and 'sitting' in r.json()['detail']
+    assert 'walk_to' not in names(robot)
+
+
+def test_walk_refuses_far_goal(env):
+    client, _, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    r = client.post('/api/body/walk', json={'x': 3.5, 'y': 0.0, 'yaw': 0.0}, headers=hdr)
+    assert r.status_code == 422 and 'max walk' in r.json()['detail']
+    assert 'walk_to' not in names(robot)
+
+
+def test_walk_moves_body_and_hand(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    hand0 = robot.hand
+    r = client.post('/api/body/walk', json={'x': 1.0, 'y': 0.5, 'yaw': math.pi / 2},
+                    headers=hdr)
+    assert r.status_code == 200, r.text
+    wait(app)
+    st = client.get('/api/state').json()
+    assert st['motion']['name'] == 'walk'
+    b = st['odom_T_body']
+    assert (b['x'], b['y'], b['yaw']) == pytest.approx((1.0, 0.5, math.pi / 2))
+    # Hand stays at the same place relative to the body: was 0.55 ahead -> now +y.
+    h = st['hand']['odom']
+    assert (h['x'], h['y'], h['z']) == pytest.approx((1.0, 0.5 + hand0.x, hand0.z))
+
+
+def test_stop_during_walk(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.powered_on = True
+    robot.gate = threading.Event()
+    r = client.post('/api/body/walk', json={'x': 1.0, 'y': 0.0, 'yaw': 0.0}, headers=hdr)
+    assert r.status_code == 200
+    assert robot.entered.wait(2.0)
+    assert client.post('/api/stop', headers=hdr).status_code == 200
+    robot.release_gate()
+    wait(app)
+    assert 'stop' in names(robot)
+    assert client.get('/api/state').json()['odom_T_body']['x'] == pytest.approx(0.0)

@@ -14,7 +14,7 @@ from bosdyn.client.robot_command import (RobotCommandBuilder, RobotCommandClient
 from bosdyn.client.robot_state import RobotStateClient
 
 from arm_studio import scan
-from utils import arm
+from utils import arm, walk
 
 HAND_COLOR = 'hand_color_image'
 
@@ -118,6 +118,10 @@ class RobotIO:
 
     def stand(self, height) -> None:
         self.cmd.robot_command(RobotCommandBuilder.synchro_stand_command(body_height=height))
+
+    def walk_to(self, x, y, yaw, *, stop_event=None) -> dict:
+        return walk.walk_to(self.robot, x, y, yaw, self.state()['odom_T_body'],
+                            stop_event=stop_event)
 
     def sit(self) -> None:
         self.cmd.robot_command(RobotCommandBuilder.synchro_sit_command())

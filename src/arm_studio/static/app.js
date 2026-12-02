@@ -2,7 +2,7 @@
 // scan, hand camera. Server is authoritative for every gate; the UI mirrors them.
 import { api, fetchScan, getToken, setToken } from './api.js';
 import { autoSidewaysAngle, hoverAndFinal, orientationQuat, qAxes, reachProblem,
-         odomToBodyRel } from './orient.js';
+         odomToBodyRel, walkProblem } from './orient.js';
 import { Scene3D } from './scene3d.js';
 import { initTasks } from './tasks.js';
 
@@ -18,10 +18,12 @@ const DRAFT_FWD_M = 0.7, DRAFT_H_M = 0.5;   // where "Marker" puts a new marker 
 let target = null;           // committed [x, y, z] odom, or null
 let draft = null;            // marker being dragged (not yet committed), or null
 let preview = null;          // {p, q, hover, final, problem, angle, draft}
+let goal = null;             // walk goal {x, y, yaw} in odom, or null
 
 const scene = new Scene3D($('view3d'), {
   onPick: p => setDraft(p),
   onDraftMove: p => { draft = p; fillInputs(p); updatePreview(); },
+  onGoal: g => { goal = g; updateGoal(); },
 });
 
 function setMsg(id, text, cls) {
@@ -141,6 +143,54 @@ function updatePreview() {
   updateButtons();
 }
 
+// --- walk goal ----------------------------------------------------------------------
+
+function goalProblem() {
+  return goal && st ? walkProblem(goal, st.odom_T_body) : null;
+}
+
+function walkBlock() {
+  return bodyBlock() || (st.sitting ? 'robot is sitting — stand first' : null);
+}
+
+function updateGoal() {
+  $('btn-go').hidden = $('btn-goal-cancel').hidden = !goal && !scene.goalArmed;
+  $('btn-go').hidden = !goal;
+  $('btn-goal').classList.toggle('active', scene.goalArmed);
+  scene.setGoal(goal);
+  if (scene.goalArmed) { setMsg('goal-info', 'press on the floor, drag to aim, release'); return; }
+  if (!goal || !st) { if (!scene.goalArmed) setMsg('goal-info', ''); return; }
+  const r = odomToBodyRel([goal.x, goal.y, 0], st.odom_T_body, 0);
+  let turn = (goal.yaw - st.odom_T_body.yaw) * 180 / Math.PI;
+  turn = ((turn + 540) % 360) - 180;
+  const problem = goalProblem();
+  setMsg('goal-info', `fwd ${r.forward_m.toFixed(2)}  left ${r.left_m.toFixed(2)}  turn ${turn.toFixed(0)}°` +
+    (problem ? ` — ${problem}` : ''), problem ? 'err' : '');
+  const why = st ? (walkBlock() || problem) : 'no robot state';
+  $('btn-go').disabled = !!why;
+  $('btn-go').title = why || 'walk to the goal (STOP / Space halts)';
+}
+
+function clearGoal() {
+  goal = null;
+  scene.armGoal(false);
+  updateGoal();
+}
+
+$('btn-goal').addEventListener('click', () => {
+  goal = null;
+  scene.armGoal(!scene.goalArmed);
+  updateGoal();
+});
+$('btn-goal-cancel').addEventListener('click', clearGoal);
+$('btn-go').addEventListener('click', async () => {
+  if (!goal || goalProblem()) return;
+  const r = await api('POST', '/api/body/walk', goal);
+  setMsg('goal-info', r.ok ? 'walking… (STOP / Space halts)' : r.detail, r.ok ? 'ok' : 'err');
+  if (r.ok) { goal = null; scene.setGoal(null); $('btn-go').hidden = $('btn-goal-cancel').hidden = true; }
+  pollState();
+});
+
 // --- rendering ----------------------------------------------------------------------
 
 function dot(id, cls) { $(id).className = `dot ${cls}`; }
@@ -215,6 +265,7 @@ async function pollState() {
     scene.setState(st);
     renderState();
     if (target || draft) updatePreview(); else updateButtons();
+    if (goal) updateGoal();
     if (tasksPanel) tasksPanel.onState();
   } else {
     $('banner-conn').hidden = false;
@@ -328,6 +379,7 @@ function typingIn(t) {
 }
 
 document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && (goal || scene.goalArmed)) { clearGoal(); return; }
   if (e.code === 'Space') {
     if (typingIn(e.target)) return;           // let names contain spaces
     e.preventDefault();                       // don't "click" a focused button

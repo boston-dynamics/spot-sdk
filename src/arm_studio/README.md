@@ -69,11 +69,25 @@ of the current pose) never need a lease.
 
 Jog buttons nudge the hand by 1, 2 or 5 cm (angle 5 degrees per step).
 
+## Walking (no GraphNav)
+
+"Walk goal" (bottom left of the 3D view), then press on the floor where the robot
+should stand and drag towards where it should face; release. A see-through body
+shows the goal and the bar reads `fwd / left / turn` from the robot. Go walks
+there in the odom frame with Spot's own walk command (built-in obstacle avoidance
+on, no path planning). Esc or Cancel drops the goal.
+
+- Goals more than 3 m away are refused (dashed ring). Speed is capped at
+  0.5 m/s and 30 deg/s; the walk gives up after twice the expected time.
+- The robot walks at normal stand height; the arm keeps its current pose.
+- Needs Control, motors on, and standing. STOP / Space halts it.
+
 ## Keyboard
 
 | key | action |
 |---|---|
 | `Space` | STOP (once per press, not on auto-repeat; ignored while typing in a text field) |
+| `Esc` | drop the walk goal |
 | `W` / `S` | hand forward / back (body heading, gravity-aligned `flat_body` x) |
 | `A` / `D` | hand left / right (`flat_body` y) |
 | `R` / `F` | hand up / down (`flat_body` z) |

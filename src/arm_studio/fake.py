@@ -60,6 +60,7 @@ class FakeRobotIO:
         self.entered = threading.Event()
         self.gripper_open = False
         self.body_z = BODY_Z
+        self.body_x = self.body_y = self.body_yaw = 0.0
         self.hand = SE3Pose(*STOW, Quat())
         self._lock = threading.Lock()
 
@@ -83,7 +84,7 @@ class FakeRobotIO:
     # --- reads -------------------------------------------------------------------
 
     def state(self) -> dict:
-        body = SE3Pose(0.0, 0.0, self.body_z, Quat())
+        body = SE3Pose(self.body_x, self.body_y, self.body_z, Quat.from_yaw(self.body_yaw))
         return {
             'odom_T_body': body, 'odom_T_flat_body': body, 'odom_T_hand': self.hand,
             'ground_z_odom': 0.0,
@@ -200,6 +201,22 @@ class FakeRobotIO:
     def stand(self, height) -> None:
         self._rec('stand', height=height)
         self.body_z = BODY_Z + height
+
+    def walk_to(self, x, y, yaw, *, stop_event=None) -> dict:
+        """Teleport the body (and the hand with it) to the goal."""
+        self._rec('walk_to', x=x, y=y, yaw=yaw, stop_event=stop_event)
+        self.entered.set()
+        if self.gate is not None:
+            self.gate.wait(10.0)
+        if stop_event is not None and stop_event.is_set():
+            return {'ok': False, 'reason': 'stopped'}
+        old = SE3Pose(self.body_x, self.body_y, self.body_z, Quat.from_yaw(self.body_yaw))
+        body_T_hand = old.inverse() * self.hand
+        self.body_x, self.body_y, self.body_yaw = x, y, yaw
+        self.body_z = BODY_Z
+        new = SE3Pose(x, y, self.body_z, Quat.from_yaw(yaw))
+        self.hand = new * body_T_hand
+        return {'ok': True, 'reason': None}
 
     def sit(self) -> None:
         self._rec('sit')

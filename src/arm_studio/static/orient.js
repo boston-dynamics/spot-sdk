@@ -4,6 +4,13 @@
 
 export const MAX_REACH_M = 0.98;                 // utils/arm.py: sphere around the arm base
 export const SHOULDER_IN_BODY_M = [0.29, 0, 0.19];  // utils/arm.py SHOULDER_IN_BODY_M
+export const MAX_WALK_M = 3.0;                      // utils/walk.py MAX_WALK_M
+
+// walk.walk_problem: null if the walk goal is acceptable, else the reason.
+export function walkProblem(g, body) {
+  const d = Math.hypot(g.x - body.x, g.y - body.y);
+  return d > MAX_WALK_M ? `goal is ${d.toFixed(2)} m away; max walk is ${MAX_WALK_M.toFixed(1)} m` : null;
+}
 export const MIN_HAND_ABOVE_GROUND_M = 0.03;
 export const SHOULDER_X_M = 0.29;   // server.SHOULDER_X_M (sideways auto heading)
 

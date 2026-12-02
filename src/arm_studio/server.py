@@ -25,9 +25,9 @@ from fastapi.staticfiles import StaticFiles
 
 from arm_studio import scan, tasks
 from arm_studio.api_models import (CaptureReq, ConstraintIn, ContactReq, GripperReq, JogReq,
-                                   MoveReq, PixelReq, StandReq, TakeReq)
+                                   MoveReq, PixelReq, StandReq, TakeReq, WalkReq)
 from arm_studio.motion import Busy, MotionRunner, Stopped
-from utils import arm
+from utils import arm, walk
 from utils.live_session import ControlError
 
 LOG = logging.getLogger(__name__)
@@ -354,6 +354,20 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
     def post_stand(req: StandReq, request: Request):
         seq = _gate(request)
         return _start('stand', lambda stop: robot.stand(req.height), seq)
+
+    @app.post('/api/body/walk')
+    def post_walk(req: WalkReq, request: Request):
+        seq = _gate(request)
+        st = _state()
+        if not st['powered_on']:
+            raise HTTPException(409, 'motors are off — Power on first')
+        if body_height_from_state(st)[1]:
+            raise HTTPException(409, 'robot is sitting — stand first')
+        problem = walk.walk_problem(req.x, req.y, st['odom_T_body'])
+        if problem:
+            raise HTTPException(422, problem)
+        return _start('walk', lambda stop: robot.walk_to(req.x, req.y, req.yaw,
+                                                         stop_event=stop), seq)
 
     @app.post('/api/body/sit')
     def post_sit(request: Request):
