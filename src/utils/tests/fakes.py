@@ -1,6 +1,9 @@
 """Fakes for Spot clients, shared by live_session and arm_studio server tests."""
 from types import SimpleNamespace
 
+from bosdyn.api import lease_pb2
+from bosdyn.client.lease import Lease
+
 
 class FakeRobot:
     client_name = 'arm_studio-host'
@@ -10,24 +13,40 @@ class FakeRobot:
 
 
 class FakeLeaseClient:
+    """Tracks the current body lease as a real Lease proto so Lease.compare works."""
+
     def __init__(self, owner='arm_studio-host'):
-        self.owner = owner
         self.calls = []
+        self.owner = None
+        self.proto = None
+        self.return_calls = 0
+
+    def _set(self, owner, seq):
+        self.owner = owner
+        self.proto = lease_pb2.Lease(resource='body', epoch='e', sequence=[seq],
+                                     client_names=[owner] if owner else [])
 
     def take(self, resource='body', **kw):
         self.calls.append('take')
-        self.owner = FakeRobot.client_name
-        return SimpleNamespace(resource=resource)
+        self._set(FakeRobot.client_name, 1)
+        return Lease(self.proto)
+
+    def steal(self, owner, seq=2):
+        """Another client (e.g. the tablet) takes the lease with a newer sequence."""
+        self._set(owner, seq)
 
     def return_lease(self, lease, **kw):
         self.calls.append('return_lease')
-        self.owner = None
+        self.return_calls += 1
+        self.owner = self.proto = None
 
     def list_leases(self, include_full_lease_info=False, **kw):
         self.calls.append('list_leases')
-        owner = (SimpleNamespace(client_name=self.owner, user_name='u')
-                 if self.owner else SimpleNamespace(client_name='', user_name=''))
-        return [SimpleNamespace(resource='body', lease_owner=owner)]
+        res = lease_pb2.LeaseResource(resource='body')
+        if self.proto is not None:
+            res.lease.CopyFrom(self.proto)
+            res.lease_owner.client_name = self.owner
+        return [res]
 
 
 def make_endpoint_status(name, age_s=0.5):

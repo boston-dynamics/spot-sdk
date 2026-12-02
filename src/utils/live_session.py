@@ -12,7 +12,7 @@ import secrets
 import threading
 
 from bosdyn.client.estop import EstopClient, EstopEndpoint, EstopKeepAlive
-from bosdyn.client.lease import LeaseClient, LeaseKeepAlive
+from bosdyn.client.lease import Lease, LeaseClient, LeaseKeepAlive
 
 LOG = logging.getLogger(__name__)
 
@@ -36,6 +36,28 @@ def other_estop_endpoints(status, own_name: str, timeout_s: float) -> list[str]:
 
 def lease_owner_is_ours(owner_name: str, own_client_name: str) -> bool:
     return bool(owner_name) and owner_name.startswith(own_client_name)
+
+
+_OURS = (Lease.CompareResult.SAME, Lease.CompareResult.SUPER_LEASE, Lease.CompareResult.SUB_LEASE)
+
+
+def _proto(lease):
+    return getattr(lease, 'lease_proto', lease)
+
+
+def holds_lease(held, resource, own_client_name: str) -> bool:
+    """True if the robot's body-lease `resource` is (a sub/super lease of) the lease we hold.
+
+    Falls back to the client-name prefix when the resource carries no lease proto.
+    """
+    if not resource.HasField('lease'):
+        return lease_owner_is_ours(resource.lease_owner.client_name, own_client_name)
+    try:
+        res = Lease(resource.lease, ignore_is_valid_check=True).compare(
+            Lease(_proto(held), ignore_is_valid_check=True))
+    except Exception:  # noqa: BLE001
+        return False
+    return res in _OURS
 
 
 class LiveSession:
@@ -63,10 +85,14 @@ class LiveSession:
     def mode(self) -> str:
         return self._mode
 
-    def take_control(self, own_estop: bool = False) -> str:
+    def take_control(self, own_estop: bool = False, force: bool = False) -> str:
         with self.lock:
             if self._mode == 'control':
-                raise ControlError('controlled by another tab')
+                if not force:
+                    raise ControlError('controlled by another tab')
+                # Recover after the controlling tab went away: rotate the token only.
+                self._token = secrets.token_hex(16)
+                return self._token
             if own_estop and not self.own_estop:
                 status = self.estop_client.get_status()
                 others = other_estop_endpoints(status, self.client_name, ESTOP_TIMEOUT_S)
@@ -81,7 +107,7 @@ class LiveSession:
                 self.own_estop = True
             self._lease = self.lease_client.take()
             self._lease_keepalive = LeaseKeepAlive(
-                self.lease_client, must_acquire=False, return_at_exit=True)
+                self.lease_client, must_acquire=False, return_at_exit=False)
             self._token = secrets.token_hex(16)
             self._mode = 'control'
             self.banner = ''
@@ -92,13 +118,19 @@ class LiveSession:
             if self._mode != 'control' or token != self._token:
                 raise ControlError('controlled by another tab' if self._mode == 'control'
                                    else 'not in control')
-            self._release_lease(return_it=True)
+            ka, lease = self._detach_lease()
+        self._finish_release(ka, lease, return_it=True)
 
-    def _release_lease(self, return_it: bool) -> None:
+    def _detach_lease(self):
+        """Clear control state (call under lock); returns (keepalive, lease) to finish outside it."""
         ka, lease = self._lease_keepalive, self._lease
         self._lease_keepalive = self._lease = None
         self._token = None
         self._mode = 'observe'
+        return ka, lease
+
+    def _finish_release(self, ka, lease, return_it: bool) -> None:
+        # Slow RPCs/thread joins: done outside self.lock.
         if ka is not None:
             try:
                 ka.shutdown()
@@ -119,21 +151,26 @@ class LiveSession:
 
     def poll_lease(self) -> None:
         with self.lock:
-            try:
-                resources = self.lease_client.list_leases()
-            except Exception:  # noqa: BLE001
-                LOG.warning('list_leases failed', exc_info=True)
+            if self._mode != 'control':
                 return
-            owner = ''
-            for r in resources:
-                if r.resource == 'body':
-                    owner = r.lease_owner.client_name
-                    break
+            held = self._lease
+        try:
+            resources = self.lease_client.list_leases(include_full_lease_info=True)
+        except Exception:  # noqa: BLE001
+            LOG.warning('list_leases failed', exc_info=True)
+            return
+        body = next((r for r in resources if r.resource == 'body'), None)
+        owner = body.lease_owner.client_name if body is not None else ''
+        with self.lock:
             self.lease_owner = owner
-            if self._mode == 'control' and not lease_owner_is_ours(owner, self.own_client_name):
-                # We no longer hold the lease: don't return it, just stop the keepalive.
-                self._release_lease(return_it=False)
-                self.banner = f'Control lost: lease taken by {owner or "unknown"}'
+            if self._mode != 'control' or self._lease is not held:
+                return
+            if body is not None and holds_lease(held, body, self.own_client_name):
+                return
+            # We no longer hold the lease: don't return it, just stop the keepalive.
+            ka, lease = self._detach_lease()
+            self.banner = f'Control lost: lease taken by {owner or "unknown"}'
+        self._finish_release(ka, lease, return_it=False)
 
     def status(self) -> dict:
         with self.lock:
@@ -154,8 +191,9 @@ class LiveSession:
     def shutdown(self) -> None:
         self._stop.set()
         with self.lock:
-            if self._mode == 'control':
-                self._release_lease(return_it=True)
+            ka, lease = self._detach_lease() if self._mode == 'control' else (None, None)
+        self._finish_release(ka, lease, return_it=lease is not None)
+        with self.lock:
             if self._estop_keepalive is not None:
                 try:
                     self._estop_keepalive.settle_then_cut()

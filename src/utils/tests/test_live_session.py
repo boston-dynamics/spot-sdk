@@ -32,9 +32,10 @@ def test_take_and_release():
     assert len(tok) == 32 and s.mode == 'control'
     s.require_control(tok)
     s.release(tok)
-    assert 'return_lease' in lease.calls
+    assert lease.return_calls == 1
     assert s.mode == 'observe'
     assert FakeKeepAlive.instances[0].shut
+    assert FakeKeepAlive.instances[0].kw['return_at_exit'] is False
 
 
 def test_wrong_token_rejected():
@@ -53,11 +54,11 @@ def test_lease_stolen_drops_to_observe():
     tok = s.take_control()
     s.poll_lease()
     assert s.mode == 'control'
-    lease.owner = 'bosdyn.android.spotapp'
+    lease.steal('bosdyn.android.spotapp')
     s.poll_lease()
     assert s.mode == 'observe'
     assert 'bosdyn.android.spotapp' in s.banner
-    assert 'return_lease' not in lease.calls
+    assert lease.return_calls == 0
     assert FakeKeepAlive.instances[0].shut
     with pytest.raises(ls.ControlError):
         s.require_control(tok)
@@ -93,3 +94,40 @@ def test_lease_owner_is_ours():
     assert ls.lease_owner_is_ours('arm_studio-host', 'arm_studio-host')
     assert ls.lease_owner_is_ours('arm_studio-host-abc', 'arm_studio-host')
     assert not ls.lease_owner_is_ours('bosdyn.android.spotapp', 'arm_studio-host')
+
+
+def test_same_lease_stays_in_control():
+    s, lease, _ = make()
+    s.take_control()
+    s.poll_lease()
+    s.poll_lease()
+    assert s.mode == 'control' and s.banner == ''
+
+
+def test_stolen_by_same_client_name_prefix_still_detected():
+    s, lease, _ = make()
+    s.take_control()
+    lease.steal('arm_studio-host-other')
+    s.poll_lease()
+    assert s.mode == 'observe' and 'arm_studio-host-other' in s.banner
+    assert lease.return_calls == 0
+
+
+def test_force_takeover_rotates_token():
+    s, lease, _ = make()
+    old = s.take_control()
+    with pytest.raises(ls.ControlError, match='another tab'):
+        s.take_control()
+    new = s.take_control(force=True)
+    assert new != old and s.mode == 'control'
+    assert lease.calls.count('take') == 1
+    with pytest.raises(ls.ControlError, match='another tab'):
+        s.require_control(old)
+    s.require_control(new)
+
+
+def test_shutdown_returns_lease_once():
+    s, lease, _ = make()
+    s.take_control()
+    s.shutdown()
+    assert lease.return_calls == 1
