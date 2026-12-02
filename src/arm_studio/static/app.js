@@ -1,0 +1,395 @@
+// arm_studio browser UI: state polling, control, target + constraint, actions, jog,
+// scan, hand camera. Server is authoritative for every gate; the UI mirrors them.
+import { api, fetchScan, getToken, setToken } from './api.js';
+import { autoSidewaysAngle, hoverAndFinal, orientationQuat, qAxes, reachProblem,
+         odomToBodyRel } from './orient.js';
+import { Scene3D } from './scene3d.js';
+import { initTasks } from './tasks.js';
+
+const $ = id => document.getElementById(id);
+const STATE_MS = 200;        // 5 Hz
+const SCAN_AUTO_MS = 2000;
+const HANDCAM_MS = 500;      // 2 Hz
+const JOG_DEG = 5;
+
+let st = null;               // last /api/state
+let target = null;           // [x, y, z] odom, or null
+let preview = null;          // {p, q, hover, final, problem, angle}
+
+const scene = new Scene3D($('view3d'), { onPick: p => setTarget(p) });
+
+function setMsg(id, text, cls) {
+  const e = $(id);
+  e.textContent = text || '';
+  e.className = `msg ${cls || ''}`;
+}
+
+// --- gating ------------------------------------------------------------------------
+
+const youControl = () => !!(st && st.you_control && getToken());
+
+function controlBlock() {
+  if (!st) return 'no robot state';
+  if (!youControl()) return st.mode === 'control' ? 'controlled by another tab' : 'Observe mode — take control first';
+  if (st.estopped) return 'robot is e-stopped';
+  if (st.motion && st.motion.state === 'running') return `motion "${st.motion.name}" is running`;
+  return null;
+}
+
+function bodyBlock() {
+  return controlBlock() || (!st.powered_on ? 'motors are off — Power on first' : null);
+}
+
+function armBlock() {
+  return bodyBlock() || (st.sitting ? 'robot is sitting — stand first' : null);
+}
+
+// --- target / constraint preview ------------------------------------------------
+
+function constraintUI() {
+  const mode = document.querySelector('input[name=mode]:checked').value;
+  const auto = mode === 'sideways' && $('c-auto').checked;
+  return { mode, auto, angle: parseFloat($('c-angle').value) || 0 };
+}
+
+function params() {
+  return {
+    clearance_m: parseFloat($('c-clearance').value) || 0,
+    object_offset_m: parseFloat($('c-offset').value) || 0,
+    contact_n: parseFloat($('c-contact-n').value) || 8,
+  };
+}
+
+function setTarget(p) {
+  target = p ? p.slice() : null;
+  if (target && st) {
+    $('tgt-x').value = target[0].toFixed(3);
+    $('tgt-y').value = target[1].toFixed(3);
+    $('tgt-h').value = (target[2] - st.ground_z_odom).toFixed(3);
+  } else if (!target) {
+    ['tgt-x', 'tgt-y', 'tgt-h'].forEach(id => { $(id).value = ''; });
+  }
+  setMsg('act-msg', '');
+  updatePreview();
+}
+
+function targetFromInputs() {
+  const x = parseFloat($('tgt-x').value), y = parseFloat($('tgt-y').value);
+  const h = parseFloat($('tgt-h').value);
+  if (!st || [x, y, h].some(Number.isNaN)) return;
+  target = [x, y, st.ground_z_odom + h];
+  updatePreview();
+}
+
+function updatePreview() {
+  const c = constraintUI();
+  $('c-auto-label').hidden = c.mode !== 'sideways';
+  $('c-angle').disabled = c.auto;
+  if (!target || !st) {
+    preview = null;
+    scene.setTarget(null);
+    $('tgt-rel').textContent = 'no target — click the cloud or the hand camera';
+    setMsg('reach-msg', '');
+    updateButtons();
+    return;
+  }
+  const body = st.odom_T_body;
+  const angle = c.auto ? autoSidewaysAngle(target, body) : c.angle;
+  if (c.auto) $('c-angle').value = angle.toFixed(1);
+  const q = orientationQuat(c.mode, angle, body.yaw);
+  const pr = params();
+  const hf = hoverAndFinal(target, q, pr.clearance_m, pr.object_offset_m);
+  const problem = reachProblem(target, body, st.ground_z_odom);
+  preview = { p: target, q, hover: hf.hover, final: hf.final, problem, angle };
+  scene.setTarget(preview);
+  const rel = odomToBodyRel(target, body, st.ground_z_odom);
+  $('tgt-rel').textContent = `fwd ${rel.forward_m.toFixed(2)}  left ${rel.left_m.toFixed(2)}  ` +
+    `h ${rel.height_m.toFixed(2)} m  (hover h ${(hf.hover[2] - st.ground_z_odom).toFixed(2)})`;
+  setMsg('reach-msg', problem ? `Out of reach: ${problem}` : '', problem ? 'err' : '');
+  updateButtons();
+}
+
+// --- rendering ----------------------------------------------------------------------
+
+function dot(id, cls) { $(id).className = `dot ${cls}`; }
+
+function renderState() {
+  const mine = youControl();
+  const pill = $('mode-pill');
+  pill.textContent = st.mode === 'control' ? (mine ? 'Control ●' : 'Control (other tab) ●') : 'Observe ●';
+  pill.className = `pill ${st.mode === 'control' ? (mine ? 'control' : 'other') : ''}`;
+  $('btn-take').hidden = mine;
+  $('btn-release').hidden = !mine;
+  $('own-estop-label').hidden = mine || st.own_estop;
+  dot('ind-power', st.powered_on ? 'on' : 'off');
+  dot('ind-estop', st.estopped ? 'bad' : 'on');
+  $('ind-estop').title = (st.estop_states || []).map(e => `${e.name}: ${e.estopped ? 'ESTOPPED' : 'ok'}`).join('\n');
+  $('ind-battery').textContent = st.battery_pct == null ? '–' : `${Math.round(st.battery_pct)}%`;
+  $('ind-lease').textContent = st.lease_owner || '–';
+  const m = st.motion || {};
+  let ms = m.state === 'running' ? `${m.name} running` : (m.name ? `${m.name} ${m.state}` : 'idle');
+  if (m.state === 'failed' && m.result && m.result.reason) ms += `: ${m.result.reason}`;
+  $('ind-motion').textContent = ms;
+
+  $('banner-estop').hidden = !st.own_estop;
+  $('banner-lease').hidden = !st.banner;
+  $('banner-lease').textContent = st.banner || '';
+  $('banner-readonly').hidden = !(st.mode === 'control' && !mine);
+
+  const h = st.hand;
+  $('live-height').textContent = `${h.height_m.toFixed(2)} m`;
+  $('live-fwdleft').textContent = `${h.forward_m.toFixed(2)} / ${h.left_m.toFixed(2)} m`;
+  $('live-orient').textContent = h.orientation === 'other' ? 'other' : `${h.orientation} ${h.angle_deg.toFixed(0)}°`;
+  $('live-grip').textContent = `${Math.round(st.gripper_open_pct)}% open`;
+  $('live-force').textContent = `${st.force.delta.toFixed(1)} N`;
+  $('live-holding').textContent = st.holding ? 'yes' : 'no';
+  const bh = st.body_height == null ? '' : `height ${st.body_height.toFixed(2)}`;
+  $('live-body').textContent = `${st.sitting ? 'sitting' : 'standing'} ${bh}`;
+}
+
+function updateButtons() {
+  const ctl = controlBlock(), body = st ? bodyBlock() : 'no robot state', armB = st ? armBlock() : 'no robot state';
+  document.querySelectorAll('button.arm').forEach(b => { b.disabled = !!armB; b.title = armB || ''; });
+  $('btn-power').disabled = !!ctl || (st && st.powered_on);
+  ['btn-stand', 'btn-crouch', 'btn-sit'].forEach(id => { $(id).disabled = !!body; });
+  const moveWhy = armB || (!preview ? 'no target' : preview.problem);
+  $('btn-move').disabled = !!moveWhy;
+  $('btn-move').title = moveWhy || 'move to the hover pose above/before the target';
+  setMsg('arm-why', armB ? `Arm disabled: ${armB}` : '');
+  $('btn-take').disabled = !st;
+}
+
+// --- polling ------------------------------------------------------------------------
+
+let tasksPanel = null;
+
+async function pollState() {
+  const sent = getToken();
+  const r = await api('GET', '/api/state');
+  if (r.ok) {
+    st = r.data;
+    $('banner-conn').hidden = true;
+    // Token rotated by a force take elsewhere, or control dropped: forget it. Only if
+    // this poll carried the current token (a poll racing a fresh take must not clear it).
+    if (sent && getToken() === sent && !st.you_control) setToken(null);
+    scene.setState(st);
+    renderState();
+    if (target) updatePreview(); else updateButtons();
+    if (tasksPanel) tasksPanel.onState();
+  } else {
+    $('banner-conn').hidden = false;
+    $('banner-conn').textContent = `state: ${r.detail}`;
+  }
+}
+
+async function stateLoop() {
+  const t0 = performance.now();
+  await pollState();
+  setTimeout(stateLoop, Math.max(0, STATE_MS - (performance.now() - t0)));
+}
+
+// --- control ------------------------------------------------------------------------
+
+async function take(force) {
+  $('take-confirm').hidden = true;
+  const r = await api('POST', '/api/control/take', { own_estop: $('own-estop').checked, force });
+  if (r.ok) {
+    setToken(r.data.token);
+    setMsg('header-msg', '');
+  } else if (r.status === 409 && /another tab/.test(r.detail) && !force) {
+    $('take-confirm').hidden = false;
+  } else {
+    setMsg('header-msg', r.detail, 'err');
+  }
+  pollState();
+}
+
+async function release() {
+  const r = await api('POST', '/api/control/release');
+  if (!r.ok) setMsg('header-msg', r.detail, 'err');
+  setToken(null);
+  pollState();
+}
+
+async function stop() {
+  const r = await api('POST', '/api/stop');
+  setMsg('header-msg', r.ok ? (r.data.note || 'stop sent') : `stop: ${r.detail}`, r.ok && !r.data.note ? 'ok' : 'err');
+  pollState();
+}
+
+$('btn-take').addEventListener('click', () => take(false));
+$('btn-take-force').addEventListener('click', () => take(true));
+$('btn-take-cancel').addEventListener('click', () => { $('take-confirm').hidden = true; });
+$('btn-release').addEventListener('click', release);
+$('btn-stop').addEventListener('click', stop);
+
+// --- actions -----------------------------------------------------------------------
+
+async function act(path, body, okText) {
+  const r = await api('POST', path, body);
+  setMsg('act-msg', r.ok ? okText : r.detail, r.ok ? 'ok' : 'err');
+  pollState();
+  return r;
+}
+
+$('btn-move').addEventListener('click', () => {
+  if (!preview || preview.problem) return;
+  const c = constraintUI(), pr = params();
+  act('/api/arm/move', {
+    target: preview.p,
+    constraint: { mode: c.mode, angle_deg: c.auto ? null : c.angle },
+    clearance_m: pr.clearance_m, object_offset_m: pr.object_offset_m,
+  }, 'move started (ends at hover)');
+});
+$('btn-contact').addEventListener('click', () => act('/api/arm/contact', {
+  max_travel_m: parseFloat($('c-travel').value) || 0.15, contact_n: params().contact_n,
+}, 'contact started'));
+$('btn-open').addEventListener('click', () => act('/api/gripper', { open: true }, 'gripper open'));
+$('btn-close').addEventListener('click', () => act('/api/gripper', { open: false }, 'gripper closed'));
+$('btn-stow').addEventListener('click', () => act('/api/arm/stow', undefined, 'stow started'));
+$('btn-ready').addEventListener('click', () => act('/api/arm/ready', undefined, 'ready started'));
+$('btn-power').addEventListener('click', () => act('/api/power_on', undefined, 'powering on'));
+$('btn-stand').addEventListener('click', () => act('/api/body/stand', { height: 0 }, 'standing'));
+$('btn-crouch').addEventListener('click', () => act('/api/body/stand', { height: -0.15 }, 'crouching'));
+$('btn-sit').addEventListener('click', () => act('/api/body/sit', undefined, 'sitting'));
+
+// --- jog ------------------------------------------------------------------------------
+
+let jogBusy = false;
+async function jog(axis, sign) {
+  if (jogBusy || armBlock()) return;
+  const step = parseFloat($('jog-step').value);
+  const body = { dx: 0, dy: 0, dz: 0, dangle_deg: 0 };
+  body[axis] = sign * (axis === 'dangle_deg' ? JOG_DEG : step);
+  jogBusy = true;
+  try { await act('/api/arm/jog', body, `jog ${axis} ${body[axis] > 0 ? '+' : ''}${body[axis]}`); }
+  finally { jogBusy = false; }
+}
+
+document.querySelectorAll('.jogb').forEach(b => {
+  const [axis, sign] = b.dataset.jog.split(':');
+  b.addEventListener('click', () => jog(axis, Number(sign)));
+});
+
+const KEYS = { w: ['dx', 1], s: ['dx', -1], a: ['dy', 1], d: ['dy', -1],
+               r: ['dz', 1], f: ['dz', -1], q: ['dangle_deg', -1], e: ['dangle_deg', 1] };
+
+function typingIn(t) {
+  return t && (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && t.type === 'text'));
+}
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space') {
+    if (typingIn(e.target)) return;           // let names contain spaces
+    e.preventDefault();                       // don't "click" a focused button
+    stop();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
+  const k = KEYS[e.key.toLowerCase()];
+  if (k && youControl()) { e.preventDefault(); jog(k[0], k[1]); }
+});
+document.addEventListener('keyup', e => { if (e.code === 'Space' && !typingIn(e.target)) e.preventDefault(); });
+
+// --- target UI ----------------------------------------------------------------------
+
+['tgt-x', 'tgt-y', 'tgt-h'].forEach(id => $(id).addEventListener('change', targetFromInputs));
+document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', updatePreview));
+['c-angle', 'c-auto', 'c-clearance', 'c-offset'].forEach(id => $(id).addEventListener('input', updatePreview));
+$('btn-target-clear').addEventListener('click', () => setTarget(null));
+
+// Same as capture: hand position pushed forward along the gripper axis by object_offset.
+$('btn-target-hand').addEventListener('click', () => {
+  if (!st) return;
+  const h = st.hand.odom, a = qAxes({ w: h.qw, x: h.qx, y: h.qy, z: h.qz }).x;
+  const off = params().object_offset_m;
+  if (st.hand.orientation !== 'other') {
+    setMode(st.hand.orientation, st.hand.angle_deg, false);
+  }
+  setTarget([h.x + a[0] * off, h.y + a[1] * off, h.z + a[2] * off]);
+  if (st.hand.orientation === 'other') setMsg('act-msg', 'hand orientation is "other"; kept the current constraint');
+});
+
+function setMode(mode, angle, auto) {
+  document.querySelector(`input[name=mode][value=${mode}]`).checked = true;
+  $('c-auto').checked = !!auto;
+  $('c-angle').value = Number(angle).toFixed(1);
+}
+
+// --- scan -----------------------------------------------------------------------------
+
+let scanBusy = false;
+async function refreshScan() {
+  if (scanBusy) return;
+  const sources = [...document.querySelectorAll('.scan-src:checked')].map(c => c.value);
+  if (!sources.length) { $('scan-info').textContent = 'pick a source'; return; }
+  scanBusy = true;
+  $('btn-scan').disabled = true;
+  try {
+    const r = await fetchScan(sources);
+    if (r.error) { $('scan-info').textContent = `scan failed: ${r.error}`; return; }
+    scene.setPoints(r.points);
+    const counts = Object.entries(r.counts).map(([k, v]) => `${k} ${v}`).join(' · ');
+    const errs = Object.entries(r.errors).map(([k, v]) => `${k}: ${v}`).join('; ');
+    $('scan-info').textContent = `${r.points.length / 3} pts (${counts})${errs ? ` — errors: ${errs}` : ''}`;
+  } finally {
+    scanBusy = false;
+    $('btn-scan').disabled = false;
+  }
+}
+
+$('btn-scan').addEventListener('click', refreshScan);
+let scanTimer = null;
+$('scan-auto').addEventListener('change', e => {
+  clearInterval(scanTimer);
+  scanTimer = e.target.checked ? setInterval(refreshScan, SCAN_AUTO_MS) : null;
+  if (e.target.checked) refreshScan();
+});
+
+// --- hand camera ------------------------------------------------------------------------
+
+const img = $('handcam-img');
+let camTimer = null;
+function nextFrame() {
+  clearTimeout(camTimer);
+  if (!$('handcam').open) return;
+  img.src = `/api/hand_image?t=${Date.now()}`;
+}
+img.addEventListener('load', () => { setMsg('handcam-msg', ''); camTimer = setTimeout(nextFrame, HANDCAM_MS); });
+img.addEventListener('error', () => {
+  setMsg('handcam-msg', 'hand image failed', 'err');
+  camTimer = setTimeout(nextFrame, HANDCAM_MS * 4);
+});
+$('handcam').addEventListener('toggle', nextFrame);
+img.addEventListener('click', async e => {
+  if (!img.naturalWidth) return;
+  const rect = img.getBoundingClientRect();
+  const u = (e.clientX - rect.left) / rect.width * img.naturalWidth;
+  const v = (e.clientY - rect.top) / rect.height * img.naturalHeight;
+  const r = await api('POST', '/api/target/from_pixel', { u, v });
+  if (!r.ok) { setMsg('handcam-msg', r.detail, 'err'); return; }
+  setMsg('handcam-msg', `target from pixel (${u.toFixed(0)}, ${v.toFixed(0)})`, 'ok');
+  setTarget(r.data.p_odom);
+});
+
+// --- tasks -----------------------------------------------------------------------------
+
+tasksPanel = initTasks({
+  getState: () => st,
+  armBlock: () => (st ? armBlock() : 'no robot state'),
+  params,
+  refreshMotion: pollState,
+  loadTarget(p, t) {
+    setMode(t.constraint.mode, t.constraint.angle_deg, false);
+    $('c-clearance').value = t.clearance_m;
+    $('c-offset').value = t.object_offset_m;
+    $('c-contact-n').value = t.contact_n;
+    setTarget(p);
+    setMsg('act-msg', `loaded "${t.name}" as target`, 'ok');
+  },
+});
+
+stateLoop();
+refreshScan();

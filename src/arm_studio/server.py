@@ -155,8 +155,13 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
     # --- reads ---------------------------------------------------------------------
 
     @app.get('/api/state')
-    def get_state():
+    def get_state(request: Request):
         st = _state()
+        try:
+            session.require_control(request.headers.get(TOKEN_HEADER))
+            you_control = True
+        except ControlError:
+            you_control = False
         body, hand, fb = st['odom_T_body'], st['odom_T_hand'], st['odom_T_flat_body']
         ground = st['ground_z_odom']
         yaw = body.rot.to_yaw()
@@ -166,7 +171,7 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         b = app.state.force_baseline
         bh, sitting = body_height_from_state(st)
         return {
-            **session.status(),
+            **session.status(), 'you_control': you_control,
             'estopped': st['estopped'], 'estop_states': st['estop_states'],
             'powered_on': st['powered_on'], 'battery_pct': st['battery_pct'],
             'odom_T_body': _pose(body), 'ground_z_odom': ground,

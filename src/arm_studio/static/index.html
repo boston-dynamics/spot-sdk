@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>arm_studio</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<header>
+  <span id="mode-pill" class="pill">Observe ●</span>
+  <button id="btn-take">Take control</button>
+  <button id="btn-release" hidden>Release</button>
+  <label id="own-estop-label" title="Register this app as an e-stop endpoint (only when no other endpoint, e.g. the tablet, is active)">
+    <input type="checkbox" id="own-estop"> own e-stop</label>
+  <span id="take-confirm" class="confirm" hidden>
+    Another tab has control.
+    <button id="btn-take-force" class="warn">Take over</button>
+    <button id="btn-take-cancel">Cancel</button>
+  </span>
+  <span id="header-msg" class="msg"></span>
+  <span class="spacer"></span>
+  <span class="stat">Power <span id="ind-power" class="dot">●</span></span>
+  <span class="stat">E-stop <span id="ind-estop" class="dot">●</span></span>
+  <span class="stat">Battery <span id="ind-battery">–</span></span>
+  <span class="stat">lease: <span id="ind-lease">–</span></span>
+  <span class="stat">motion: <span id="ind-motion">idle</span></span>
+  <button id="btn-stop" class="stop" title="Stop (Space)">■ STOP</button>
+</header>
+<div id="banners">
+  <div id="banner-conn" class="banner err" hidden></div>
+  <div id="banner-estop" class="banner warn" hidden>App is the e-stop — it stays registered until the server exits (then the robot sits and power is cut).</div>
+  <div id="banner-lease" class="banner err" hidden></div>
+  <div id="banner-readonly" class="banner info" hidden>Controlled by another tab — this tab is read-only.</div>
+</div>
+<main>
+  <section id="left">
+    <div id="view3d">
+      <div id="scan-bar" class="toolbar">
+        <button id="btn-scan">Refresh scan</button>
+        <label><input type="checkbox" id="scan-auto"> Auto (2 s)</label>
+        <span class="sep">sources</span>
+        <label><input type="checkbox" class="scan-src" value="lidar" checked> lidar</label>
+        <label><input type="checkbox" class="scan-src" value="body" checked> body</label>
+        <label><input type="checkbox" class="scan-src" value="hand"> hand</label>
+        <span id="scan-info" class="muted"></span>
+      </div>
+      <div id="view-hint" class="muted">click the cloud = set target · drag = orbit</div>
+    </div>
+    <details id="handcam">
+      <summary>Hand camera <span class="muted">(click image = set target)</span></summary>
+      <div class="handcam-body">
+        <img id="handcam-img" alt="hand camera">
+        <div id="handcam-msg" class="msg"></div>
+      </div>
+    </details>
+  </section>
+
+  <aside id="side">
+    <section>
+      <h2>Live</h2>
+      <div class="grid2 mono">
+        <span>height</span><span id="live-height">–</span>
+        <span>fwd / left</span><span id="live-fwdleft">–</span>
+        <span>orient</span><span id="live-orient">–</span>
+        <span>grip</span><span id="live-grip">–</span>
+        <span>force |ΔF|</span><span id="live-force">–</span>
+        <span>holding</span><span id="live-holding">–</span>
+        <span>body</span><span id="live-body">–</span>
+      </div>
+    </section>
+
+    <section>
+      <h2>Target <button id="btn-target-hand" class="small" title="Set the target from the current hand pose">From hand</button>
+        <button id="btn-target-clear" class="small">Clear</button></h2>
+      <div class="row">
+        <label>x <input type="number" id="tgt-x" step="0.01"></label>
+        <label>y <input type="number" id="tgt-y" step="0.01"></label>
+        <label>h <input type="number" id="tgt-h" step="0.01" title="height above ground"></label>
+      </div>
+      <div id="tgt-rel" class="muted mono">no target</div>
+      <div class="row radios">
+        <label><input type="radio" name="mode" value="top_down" checked> top-down</label>
+        <label><input type="radio" name="mode" value="sideways"> sideways</label>
+      </div>
+      <div class="row">
+        <label>angle° <input type="number" id="c-angle" value="0" step="5"></label>
+        <label id="c-auto-label" class="inline"><input type="checkbox" id="c-auto" checked> auto</label>
+      </div>
+      <div class="row">
+        <label>clearance <input type="number" id="c-clearance" value="0.10" step="0.01" min="0" max="0.5"></label>
+        <label>obj offset <input type="number" id="c-offset" value="0.05" step="0.01" min="0" max="0.3"></label>
+      </div>
+      <div class="row">
+        <label>contact N <input type="number" id="c-contact-n" value="8" step="1" min="1"></label>
+        <label>max travel <input type="number" id="c-travel" value="0.15" step="0.01" min="0.01" max="0.5"></label>
+      </div>
+      <div id="reach-msg" class="msg"></div>
+      <div class="row buttons">
+        <button id="btn-move" class="arm primary">Move</button>
+        <button id="btn-contact" class="arm">Contact</button>
+        <button id="btn-open" class="arm">Open</button>
+        <button id="btn-close" class="arm">Close</button>
+      </div>
+      <div id="act-msg" class="msg"></div>
+    </section>
+
+    <section>
+      <h2>Jog <span class="muted">(W/S A/D R/F Q/E)</span></h2>
+      <div class="jog">
+        <button class="arm jogb" data-jog="dx:1" title="W">+x fwd</button>
+        <button class="arm jogb" data-jog="dx:-1" title="S">−x back</button>
+        <button class="arm jogb" data-jog="dy:1" title="A">+y left</button>
+        <button class="arm jogb" data-jog="dy:-1" title="D">−y right</button>
+        <button class="arm jogb" data-jog="dz:1" title="R">+z up</button>
+        <button class="arm jogb" data-jog="dz:-1" title="F">−z down</button>
+        <button class="arm jogb" data-jog="dangle_deg:-1" title="Q">−angle</button>
+        <button class="arm jogb" data-jog="dangle_deg:1" title="E">+angle</button>
+      </div>
+      <label class="inline">step
+        <select id="jog-step">
+          <option value="0.01">1 cm</option>
+          <option value="0.02" selected>2 cm</option>
+          <option value="0.05">5 cm</option>
+        </select>
+        <span class="muted">angle 5°/step</span>
+      </label>
+    </section>
+
+    <section>
+      <h2>Body / arm</h2>
+      <div class="row buttons">
+        <button id="btn-power" class="body">Power on</button>
+        <button id="btn-stand" class="body">Stand</button>
+        <button id="btn-crouch" class="body">Crouch</button>
+        <button id="btn-sit" class="body">Sit</button>
+        <button id="btn-stow" class="arm">Stow</button>
+        <button id="btn-ready" class="arm">Ready</button>
+      </div>
+      <div id="arm-why" class="msg"></div>
+    </section>
+
+    <section>
+      <h2>Tasks</h2>
+      <div class="row">
+        <input type="text" id="task-name" placeholder="task name">
+        <select id="task-action">
+          <option value="place">place</option>
+          <option value="pose">pose</option>
+        </select>
+        <button id="btn-task-save" title="Capture the current hand pose as a task">Save</button>
+      </div>
+      <span id="task-overwrite" class="confirm" hidden>
+        Task exists. <button id="btn-task-overwrite" class="warn">Overwrite</button>
+        <button id="btn-task-overwrite-cancel">Cancel</button>
+      </span>
+      <div id="task-msg" class="msg"></div>
+      <ul id="task-list"></ul>
+    </section>
+  </aside>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

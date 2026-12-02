@@ -239,6 +239,18 @@ def test_from_pixel(env):
     assert client.post('/api/target/from_pixel', json={'u': 1, 'v': 1}).status_code == 422
 
 
+def test_state_you_control_tracks_token(env):
+    client, _, _, _ = env
+    assert client.get('/api/state').json()['you_control'] is False
+    hdr = take(client)
+    assert client.get('/api/state', headers=hdr).json()['you_control'] is True
+    assert client.get('/api/state').json()['you_control'] is False
+    r = client.post('/api/control/take', json={'force': True})
+    new = {H: r.json()['token']}
+    assert client.get('/api/state', headers=hdr).json()['you_control'] is False
+    assert client.get('/api/state', headers=new).json()['you_control'] is True
+
+
 def test_release_returns_to_observe(env):
     client, _, _, _ = env
     hdr = take(client)
