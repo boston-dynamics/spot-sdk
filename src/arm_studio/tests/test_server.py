@@ -1,8 +1,10 @@
 import json
+import math
 import threading
 
 import numpy as np
 import pytest
+from bosdyn.client.math_helpers import Quat, SE3Pose
 from fastapi.testclient import TestClient
 
 from arm_studio import server
@@ -297,11 +299,13 @@ def test_put_tasks_and_bad_file(env):
     assert r.status_code == 500 and 'detail' in r.json()
 
 
-def test_estop_endpoints_need_token(env):
+def test_estop_allow_needs_token_settle_cut_need_own_estop(env):
     client, _, _, _ = env
-    for a in ('settle', 'cut', 'allow'):
+    r = client.post('/api/estop/allow')
+    assert r.status_code == 409 and 'not in control' in r.json()['detail']
+    for a in ('settle', 'cut'):
         r = client.post(f'/api/estop/{a}')
-        assert r.status_code == 409 and 'not in control' in r.json()['detail']
+        assert r.status_code == 409 and r.json()['detail'] == 'app is not the e-stop'
 
 
 def test_estop_endpoints_409_when_not_own_estop(env):
@@ -329,3 +333,216 @@ def test_estop_endpoints_call_keepalive(env):
     assert client.post('/api/estop/allow', headers=hdr).status_code == 200
     assert ka.allowed
     assert client.get('/api/state').json()['estop_cut'] is False
+
+
+# --- final-review fixes -----------------------------------------------------------
+
+def test_move_passes_stop_event_and_honours_stop(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.gate = threading.Event()
+    body = {'target': IN_REACH, 'constraint': TOP_DOWN}
+    assert client.post('/api/arm/move', json=body, headers=hdr).status_code == 200
+    assert robot.entered.wait(2.0)
+    hand_before = robot.hand
+    assert client.post('/api/stop').status_code == 200
+    robot.release_gate()
+    wait(app)
+    kw = [c for c in robot.calls if c[0] == 'move_to_target'][0][1]
+    assert kw['stop_event'] is app.state.motion.stop_event
+    assert robot.move_saw_stop is True
+    assert robot.hand is hand_before
+    st = client.get('/api/state').json()['motion']
+    assert st['state'] == 'stopped' and st['result']['reason'] == 'stopped'
+
+
+def test_stop_between_gate_and_claim_prevents_motion(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    real_state = robot.state
+
+    def state_then_stop():      # STOP lands while the handler is between gate and claim
+        app.state.motion.request_stop()
+        return real_state()
+    robot.state = state_then_stop
+    r = client.post('/api/arm/move', json={'target': IN_REACH, 'constraint': TOP_DOWN},
+                    headers=hdr)
+    assert r.status_code == 409 and 'STOP' in r.json()['detail']
+    assert 'move_to_target' not in names(robot)
+    assert app.state.motion.stop_event.is_set()
+    robot.state = real_state
+    r = client.post('/api/arm/jog', json={'dx': 0.01}, headers=hdr)
+    assert r.status_code == 200      # a fresh request after the STOP is fine
+
+
+def test_stop_endpoint_bumps_stop_seq(env):
+    client, app, _, _ = env
+    seq = app.state.motion.stop_seq
+    client.post('/api/stop')
+    assert app.state.motion.stop_seq == seq + 1
+
+
+def own_estop_take(client):
+    FakeKeepAlive.instances.clear()
+    r = client.post('/api/control/take', json={'own_estop': True})
+    assert r.status_code == 200, r.text
+    return {H: r.json()['token']}
+
+
+def test_own_estop_cut_and_settle_work_after_release(env):
+    client, app, robot, _ = env
+    hdr = own_estop_take(client)
+    ka = app.state.session._estop_keepalive
+    assert client.post('/api/control/release', headers=hdr).status_code == 200
+    assert client.post('/api/estop/settle').status_code == 200
+    assert ka.cut
+    assert client.post('/api/estop/cut').status_code == 200
+    assert ka.hard_cut
+    # Allow stays token-gated.
+    ka.allowed = False
+    r = client.post('/api/estop/allow')
+    assert r.status_code == 409 and not ka.allowed
+    hdr = take(client)
+    assert client.post('/api/estop/allow', headers=hdr).status_code == 200 and ka.allowed
+
+
+def test_own_estop_cut_works_when_take_failed_after_registration(env):
+    client, app, _, _ = env
+    session = app.state.session
+
+    def boom(*a, **kw):
+        raise RuntimeError('lease take failed')
+    session.lease_client.take = boom
+    r = client.post('/api/control/take', json={'own_estop': True})
+    assert r.status_code == 502 and 'lease take failed' in r.json()['detail']
+    assert session.own_estop and session.mode == 'observe'
+    assert client.post('/api/estop/cut').status_code == 200
+    assert session._estop_keepalive.hard_cut
+
+
+def test_estop_cut_stops_running_motion(env):
+    client, app, robot, _ = env
+    hdr = own_estop_take(client)
+    robot.gate = threading.Event()
+    body = {'target': IN_REACH, 'constraint': TOP_DOWN}
+    assert client.post('/api/arm/move', json=body, headers=hdr).status_code == 200
+    assert robot.entered.wait(2.0)
+    assert client.post('/api/estop/cut').status_code == 200
+    assert app.state.motion.stop_event.is_set()
+    robot.release_gate()
+    wait(app)
+
+
+def test_contact_rejects_other_orientation(env):
+    client, _, robot, _ = env
+    hdr = take(client)
+    robot.hand = SE3Pose(0.6, 0.0, 0.6, Quat.from_pitch(math.radians(45)))
+    r = client.post('/api/arm/contact', json={}, headers=hdr)
+    assert r.status_code == 422 and 'orientation' in r.json()['detail']
+    assert 'contact_along_axis' not in names(robot)
+
+
+def test_contact_rejects_unreachable_end(env):
+    client, _, robot, _ = env
+    hdr = take(client)
+    robot.hand = SE3Pose(0.85, 0.0, 0.6, Quat())       # sideways, pointing +x
+    r = client.post('/api/arm/contact', json={'max_travel_m': 0.2}, headers=hdr)
+    assert r.status_code == 422 and 'reach' in r.json()['detail']
+    assert 'contact_along_axis' not in names(robot)
+    # Top-down near the floor: the end is clamped above ground, so it is allowed.
+    robot.set_hand_top_down([0.7, 0.0, 0.15])
+    r = client.post('/api/arm/contact', json={'max_travel_m': 0.25}, headers=hdr)
+    assert r.status_code == 200, r.text
+
+
+def test_contact_max_travel_capped(env):
+    client, _, _, _ = env
+    hdr = take(client)
+    r = client.post('/api/arm/contact', json={'max_travel_m': 0.3}, headers=hdr)
+    assert r.status_code == 422
+
+
+def test_move_uses_live_crouch_for_table_target(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.body_z = 0.364            # crouched (-0.15) by the tablet
+    r = client.post('/api/arm/move', json={'target': IN_REACH, 'constraint': TOP_DOWN},
+                    headers=hdr)
+    assert r.status_code == 200, r.text
+    wait(app)
+    kw = [c for c in robot.calls if c[0] == 'move_to_target'][0][1]
+    assert kw['body_height'] == pytest.approx(-0.15, abs=0.01)
+    res = client.get('/api/state').json()['motion']['result']
+    assert res['body_height'] == pytest.approx(-0.15, abs=0.01)
+
+
+def test_run_task_passes_body_height_and_stop_event(env):
+    client, app, robot, _ = env
+    robot.set_hand_top_down([0.7, 0.1, 0.9])
+    assert client.post('/api/tasks/capture', json={'name': 't'}).status_code == 200
+    hdr = take(client)
+    robot.body_z = 0.364
+    assert client.post('/api/tasks/t/run', headers=hdr).status_code == 200
+    wait(app)
+    kw = [c for c in robot.calls if c[0] == 'move_to_target'][0][1]
+    assert kw['body_height'] == pytest.approx(-0.15, abs=0.01)
+    assert kw['stop_event'] is app.state.motion.stop_event
+    contact = [c for c in robot.calls if c[0] == 'contact_along_axis'][0][1]
+    assert contact['body_height'] == pytest.approx(-0.15, abs=0.01)
+
+
+def test_stand_height_range(env):
+    client, _, _, _ = env
+    hdr = take(client)
+    assert client.post('/api/body/stand', json={'height': -0.25}, headers=hdr).status_code == 422
+    assert client.post('/api/body/stand', json={'height': -0.2}, headers=hdr).status_code == 200
+
+
+def test_sit_stows_unstowed_arm_first(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    assert client.post('/api/arm/ready', headers=hdr).status_code == 200
+    wait(app)
+    robot.calls.clear()
+    assert client.post('/api/body/sit', headers=hdr).status_code == 200
+    wait(app)
+    assert names(robot) == ['stow', 'sit']
+    assert robot.calls[0][1]['body_height'] == pytest.approx(0.0, abs=0.01)
+    robot.calls.clear()
+    # Already stowed (and sitting): no extra stow.
+    assert client.post('/api/body/stand', json={'height': 0.0}, headers=hdr).status_code == 200
+    wait(app)
+    robot.calls.clear()
+    assert client.post('/api/body/sit', headers=hdr).status_code == 200
+    wait(app)
+    assert names(robot) == ['sit']
+
+
+def test_sit_not_sent_when_stow_fails(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    assert client.post('/api/arm/ready', headers=hdr).status_code == 200
+    wait(app)
+    robot.stow_ok = False
+    robot.calls.clear()
+    assert client.post('/api/body/sit', headers=hdr).status_code == 200
+    wait(app)
+    assert names(robot) == ['stow']
+    st = client.get('/api/state').json()['motion']
+    assert st['state'] == 'failed' and 'stow' in st['result']['reason']
+
+
+def test_shutdown_stops_busy_motion_before_session_shutdown(env):
+    client, app, robot, _ = env
+    hdr = take(client)
+    robot.gate = threading.Event()
+    body = {'target': IN_REACH, 'constraint': TOP_DOWN}
+    assert client.post('/api/arm/move', json=body, headers=hdr).status_code == 200
+    assert robot.entered.wait(2.0)
+    robot.stop_error = 'boom'           # a failing stop must not block the shutdown
+    server.shutdown(app, robot)
+    assert app.state.motion.stop_event.is_set()
+    assert 'stop' in names(robot)
+    assert app.state.session.mode == 'observe'
+    robot.release_gate()
+    wait(app)

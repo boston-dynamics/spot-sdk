@@ -54,6 +54,9 @@ class FakeRobotIO:
         self.jog_error: str | None = None
         self.stop_error: str | None = None          # tests: make stop() raise
         self.gate: threading.Event | None = None     # tests: block move_to_target
+        self.move_saw_stop = False                   # move_to_target saw a set stop_event
+        self.stow_ok = True                          # tests: make stow() report failure
+        self.stowed = True
         self.entered = threading.Event()
         self.gripper_open = False
         self.body_z = BODY_Z
@@ -65,6 +68,7 @@ class FakeRobotIO:
     def set_hand_top_down(self, p, angle_deg=0.0):
         q = arm.orientation_quat(arm.Constraint('top_down', angle_deg), 0.0)
         self.hand = SE3Pose(p[0], p[1], p[2], q)
+        self.stowed = False
 
     def release_gate(self):
         if self.gate is not None:
@@ -84,6 +88,7 @@ class FakeRobotIO:
             'odom_T_body': body, 'odom_T_flat_body': body, 'odom_T_hand': self.hand,
             'ground_z_odom': 0.0,
             'gripper_open_pct': 100.0 if self.gripper_open else 0.0, 'holding': False,
+            'arm_stowed': self.stowed,
             'force': (0.0, 0.0, 0.0), 'powered_on': self.powered_on,
             'estopped': self.estopped,
             'estop_states': [{'name': 'fake', 'estopped': self.estopped}],
@@ -120,17 +125,23 @@ class FakeRobotIO:
 
     # --- motion ------------------------------------------------------------------
 
-    def move_to_target(self, p_odom, c, *, clearance_m, object_offset_m) -> dict:
+    def move_to_target(self, p_odom, c, *, body_height, clearance_m, object_offset_m,
+                       stop_event=None) -> dict:
         self._rec('move_to_target', p_odom=np.asarray(p_odom, float), c=c,
-                  clearance_m=clearance_m, object_offset_m=object_offset_m)
+                  body_height=body_height, clearance_m=clearance_m,
+                  object_offset_m=object_offset_m, stop_event=stop_event)
         self.entered.set()
         if self.gate is not None:
             self.gate.wait(10.0)
+        bh = arm.CROUCH_BODY_HEIGHT_M if p_odom[2] < arm.CROUCH_BELOW_M else body_height
+        if stop_event is not None and stop_event.is_set():
+            self.move_saw_stop = True
+            return {'ok': False, 'reason': 'stopped', 'body_height': bh}
         q = arm.orientation_quat(c, 0.0)
         hover, final = arm.hover_and_final(np.asarray(p_odom, float), q, clearance_m,
                                            object_offset_m)
         self.hand = SE3Pose(hover[0], hover[1], hover[2], q)
-        bh = arm.CROUCH_BODY_HEIGHT_M if p_odom[2] < arm.CROUCH_BELOW_M else 0.0
+        self.stowed = False
         self.body_z = BODY_Z + bh   # move_to_target stands/crouches first
         return {'ok': True, 'reason': None, 'hover': hover.tolist(), 'final': final.tolist(),
                 'body_height': bh}
@@ -159,6 +170,7 @@ class FakeRobotIO:
         if problem:
             raise ValueError(problem)
         self.hand = new
+        self.stowed = False
 
     def set_gripper(self, open_: bool) -> None:
         self._rec('set_gripper', open_=open_)
@@ -169,14 +181,20 @@ class FakeRobotIO:
         h = self.hand
         self.hand = SE3Pose(h.x, h.y, h.z + dz, h.rot)
 
-    def stow(self, *, body_height) -> None:
+    def stow(self, *, body_height) -> bool:
         self._rec('stow', body_height=body_height)
+        if not self.stow_ok:
+            return False
         self.hand = SE3Pose(*STOW, Quat())
         self.gripper_open = False
+        self.stowed = True
+        return True
 
-    def ready(self, *, body_height) -> None:
+    def ready(self, *, body_height) -> bool:
         self._rec('ready', body_height=body_height)
         self.hand = SE3Pose(*READY, Quat())
+        self.stowed = False
+        return True
 
     def stand(self, height) -> None:
         self._rec('stand', height=height)

@@ -24,7 +24,7 @@ class MoveReq(BaseModel):
 
 
 class ContactReq(BaseModel):
-    max_travel_m: float = Field(0.15, gt=0.0, le=0.5)
+    max_travel_m: float = Field(0.15, gt=0.0, le=0.25)
     contact_n: float = Field(8.0, gt=0.0)
 
 
@@ -40,7 +40,7 @@ class GripperReq(BaseModel):
 
 
 class StandReq(BaseModel):
-    height: float = Field(0.0, ge=-0.3, le=0.2)
+    height: float = Field(0.0, ge=-0.2, le=0.2)   # lower than -0.2 reads as sitting
 
 
 class PixelReq(BaseModel):

@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from arm_studio import scan, tasks
 from arm_studio.api_models import (CaptureReq, ConstraintIn, ContactReq, GripperReq, JogReq,
                                    MoveReq, PixelReq, StandReq, TakeReq)
-from arm_studio.motion import Busy, MotionRunner
+from arm_studio.motion import Busy, MotionRunner, Stopped
 from utils import arm
 from utils.live_session import ControlError
 
@@ -38,7 +38,7 @@ GRIPPER_SETTLE_S = 1.2      # wait after opening before retracting (as in spot_d
 SHOULDER_X_M = 0.29         # arm base ahead of the body origin (sideways auto-heading)
 NOMINAL_BODY_ABOVE_GROUND_M = 0.515   # measured: 0.515 at stand height 0, 0.364 at -0.15
 SITTING_BELOW_M = 0.30      # body origin lower than this above ground -> sitting
-BODY_HEIGHT_MIN, BODY_HEIGHT_MAX = -0.3, 0.2   # same range as StandReq
+BODY_HEIGHT_MIN, BODY_HEIGHT_MAX = -0.2, 0.2   # same range as StandReq (lower reads as sitting)
 
 
 # --- helpers --------------------------------------------------------------------
@@ -99,7 +99,10 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         except Exception as e:  # noqa: BLE001
             raise HTTPException(502, f'robot state failed: {type(e).__name__}: {e}') from e
 
-    def _gate(request: Request) -> None:
+    def _gate(request: Request) -> int:
+        """409 unless this tab controls an un-e-stopped, idle robot. Returns the STOP
+        sequence read *before* the checks, for _start/_sync to compare at claim time."""
+        seq = motion.stop_seq
         try:
             session.require_control(request.headers.get(TOKEN_HEADER))
         except ControlError as e:
@@ -112,6 +115,7 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             raise HTTPException(409, 'robot is e-stopped')
         if motion.busy():
             raise HTTPException(409, f"motion {motion.status['name']!r} is running")
+        return seq
 
     def _baseline():
         try:
@@ -119,18 +123,18 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         except Exception:  # noqa: BLE001
             LOG.warning('force baseline read failed', exc_info=True)
 
-    def _start(name, fn):
+    def _start(name, fn, seq):
         _baseline()
         try:
-            motion.start(name, fn)
-        except Busy as e:
+            motion.start(name, fn, seq=seq)
+        except (Busy, Stopped) as e:
             raise HTTPException(409, str(e)) from e
         return {'ok': True, 'motion': name}
 
-    def _sync(name, fn):
+    def _sync(name, fn, seq):
         try:
-            motion.run_sync(name, fn)
-        except Busy as e:
+            motion.run_sync(name, fn, seq=seq)
+        except (Busy, Stopped) as e:
             raise HTTPException(409, str(e)) from e
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
@@ -138,19 +142,19 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             raise HTTPException(502, f'{name} failed: {type(e).__name__}: {e}') from e
         return {'ok': True}
 
-    def _arm_ready(request: Request) -> tuple[dict, float]:
-        """Gate an arm motion; 409 if sitting. Returns (state, live body_height)."""
-        _gate(request)
+    def _arm_ready(request: Request) -> tuple[dict, float, int]:
+        """Gate an arm motion; 409 if sitting. Returns (state, live body_height, stop seq)."""
+        seq = _gate(request)
         st = _state()
         h, sitting = body_height_from_state(st)
         if sitting:
             raise HTTPException(409, 'robot is sitting — stand first')
-        return st, h
+        return st, h, seq
 
-    def _reach_check(p, st):
+    def _reach_check(p, st, what='target'):
         problem = arm.reach_problem(p, st['odom_T_body'], st['ground_z_odom'])
         if problem:
-            raise HTTPException(422, problem)
+            raise HTTPException(422, problem if what == 'target' else f'{what}: {problem}')
 
     # --- reads ---------------------------------------------------------------------
 
@@ -224,6 +228,8 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             return {'token': session.take_control(own_estop=req.own_estop, force=req.force)}
         except ControlError as e:
             raise HTTPException(409, str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'take control failed: {type(e).__name__}: {e}') from e
 
     @app.post('/api/control/release')
     def post_release(request: Request):
@@ -231,8 +237,9 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             session.require_control(request.headers.get(TOKEN_HEADER))
         except ControlError as e:
             raise HTTPException(409, str(e)) from e
-        if motion.busy():
-            motion.stop_event.set()
+        busy = motion.busy()
+        motion.request_stop()       # also refuses a motion gated just before the release
+        if busy:
             try:
                 robot.stop()
             except Exception:  # noqa: BLE001 -- releasing the lease matters more
@@ -245,7 +252,7 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
 
     @app.post('/api/stop')
     def post_stop():
-        motion.stop_event.set()
+        motion.request_stop()
         if session.mode != 'control':
             # No lease: a robot_command would fail. The tablet holds the lease and the stop.
             return {'ok': True, 'note': 'not in control — use the tablet to stop'}
@@ -256,8 +263,13 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         return {'ok': True}
 
     def _estop(action: str, request: Request):
+        """settle/cut need only that this app is the e-stop (it may be the only one, e.g.
+        after Release or a lost lease); allow also needs the control token."""
         try:
-            session.require_control(request.headers.get(TOKEN_HEADER))
+            if action == 'allow':
+                session.require_control(request.headers.get(TOKEN_HEADER))
+            elif session.own_estop:
+                motion.request_stop()   # the cut ends any motion; don't let it continue
             session.estop_action(action)
         except ControlError as e:
             raise HTTPException(409, str(e)) from e
@@ -281,55 +293,77 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
 
     @app.post('/api/arm/move')
     def post_move(req: MoveReq, request: Request):
-        st, _ = _arm_ready(request)
+        st, bh, seq = _arm_ready(request)
         p = np.asarray(req.target, dtype=float)
         _reach_check(p, st)
         c = resolve_constraint(req.constraint, p, st['odom_T_body'])
         return _start('move', lambda stop: robot.move_to_target(
-            p, c, clearance_m=req.clearance_m, object_offset_m=req.object_offset_m))
+            p, c, body_height=bh, clearance_m=req.clearance_m,
+            object_offset_m=req.object_offset_m, stop_event=stop), seq)
 
     @app.post('/api/arm/contact')
     def post_contact(req: ContactReq, request: Request):
-        _, bh = _arm_ready(request)
+        st, bh, seq = _arm_ready(request)
+        hand = st['odom_T_hand']
+        mode, _ = arm.classify_orientation(hand.rot, st['odom_T_body'].rot.to_yaw())
+        if mode == 'other':
+            raise HTTPException(422, 'hand orientation is neither top_down nor sideways; '
+                                     'Move to a target first')
+        end = arm.contact_end_point([hand.x, hand.y, hand.z], arm.gripper_axis(hand.rot),
+                                    req.max_travel_m, st['ground_z_odom'])
+        _reach_check(end, st, what='contact end point')
         return _start('contact', lambda stop: robot.contact_along_axis(
             max_travel_m=req.max_travel_m, contact_n=req.contact_n,
-            body_height=bh, stop_event=stop))
+            body_height=bh, stop_event=stop), seq)
 
     @app.post('/api/arm/jog')
     def post_jog(req: JogReq, request: Request):
-        _, bh = _arm_ready(request)
+        _, bh, seq = _arm_ready(request)
         return _sync('jog', lambda stop: robot.jog(req.dx, req.dy, req.dz, req.dangle_deg,
-                                                   body_height=bh))
+                                                   body_height=bh), seq)
 
     @app.post('/api/gripper')
     def post_gripper(req: GripperReq, request: Request):
-        _arm_ready(request)
-        return _sync('gripper', lambda stop: robot.set_gripper(req.open))
+        _, _, seq = _arm_ready(request)
+        return _sync('gripper', lambda stop: robot.set_gripper(req.open), seq)
 
     @app.post('/api/arm/stow')
     def post_stow(request: Request):
-        _, bh = _arm_ready(request)
-        return _start('stow', lambda stop: robot.stow(body_height=bh))
+        _, bh, seq = _arm_ready(request)
+        return _start('stow', lambda stop: robot.stow(body_height=bh), seq)
 
     @app.post('/api/arm/ready')
     def post_ready(request: Request):
-        _, bh = _arm_ready(request)
-        return _start('ready', lambda stop: robot.ready(body_height=bh))
+        _, bh, seq = _arm_ready(request)
+        return _start('ready', lambda stop: robot.ready(body_height=bh), seq)
 
     @app.post('/api/body/stand')
     def post_stand(req: StandReq, request: Request):
-        _gate(request)
-        return _start('stand', lambda stop: robot.stand(req.height))
+        seq = _gate(request)
+        return _start('stand', lambda stop: robot.stand(req.height), seq)
 
     @app.post('/api/body/sit')
     def post_sit(request: Request):
-        _gate(request)
-        return _start('sit', lambda stop: robot.sit())
+        seq = _gate(request)
+        st = _state()
+        bh, sitting = body_height_from_state(st)
+        stow_first = not sitting and not st.get('arm_stowed', True)
+
+        def run(stop):
+            # Sitting with the arm out can put the hand into the ground: stow first.
+            if stow_first:
+                if not robot.stow(body_height=bh):
+                    return {'ok': False, 'reason': 'stow failed; not sitting'}
+                if stop.is_set():
+                    return {'ok': False, 'reason': 'stopped'}
+            robot.sit()
+            return {'ok': True, 'stowed_first': stow_first}
+        return _start('sit', run, seq)
 
     @app.post('/api/power_on')
     def post_power_on(request: Request):
-        _gate(request)
-        return _start('power_on', lambda stop: robot.power_on())
+        seq = _gate(request)
+        return _start('power_on', lambda stop: robot.power_on(), seq)
 
     # --- tasks ---------------------------------------------------------------------
 
@@ -373,7 +407,7 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
 
     @app.post('/api/tasks/{name}/run')
     def post_run_task(name: str, request: Request):
-        st, _ = _arm_ready(request)
+        st, bh0, seq = _arm_ready(request)
         with tasks_lock:
             task = next((t for t in _load().tasks if t.name == name), None)
         if task is None:
@@ -383,13 +417,15 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         c = arm.Constraint(task.constraint.mode, task.constraint.angle_deg)
 
         def run(stop):
-            steps = {'move': robot.move_to_target(p, c, clearance_m=task.clearance_m,
-                                                  object_offset_m=task.object_offset_m)}
+            steps = {'move': robot.move_to_target(p, c, body_height=bh0,
+                                                  clearance_m=task.clearance_m,
+                                                  object_offset_m=task.object_offset_m,
+                                                  stop_event=stop)}
             if not steps['move'].get('ok'):
                 return {'ok': False, 'reason': steps['move'].get('reason'), 'steps': steps}
             if task.action == 'pose' or stop.is_set():
                 return {'ok': not stop.is_set(), 'steps': steps}
-            # Height move just commanded (crouch or 0); live state may still lag it.
+            # Height move just commanded (crouch or kept); live state may still lag it.
             bh = steps['move'].get('body_height')
             if bh is None:
                 bh = body_height_from_state(robot.state())[0]
@@ -406,11 +442,24 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
                 return {'ok': False, 'reason': 'stopped', 'steps': steps}
             robot.stow(body_height=bh)
             return {'ok': True, 'steps': steps}
-        return _start(f'task:{name}', run)
+        return _start(f'task:{name}', run, seq)
 
     if STATIC_DIR.is_dir():
         app.mount('/', StaticFiles(directory=str(STATIC_DIR), html=True), name='static')
     return app
+
+
+def shutdown(app, robot) -> None:
+    """Server exit: stop a running motion (needs the lease), then release the session."""
+    motion = app.state.motion
+    busy = motion.busy()
+    motion.request_stop()
+    if busy:
+        try:
+            robot.stop()
+        except Exception:  # noqa: BLE001 -- releasing the session matters more
+            LOG.exception('stop on shutdown failed')
+    app.state.session.shutdown()
 
 
 def main(argv=None):
@@ -437,10 +486,11 @@ def main(argv=None):
         session, robot = LiveSession(spot), RobotIO(spot)
     session.start_watch(1.0)
     import uvicorn
+    app = create_app(session, robot, args.tasks)
     try:
-        uvicorn.run(create_app(session, robot, args.tasks), host=args.host, port=args.port)
+        uvicorn.run(app, host=args.host, port=args.port)
     finally:
-        session.shutdown()
+        shutdown(app, robot)
 
 
 if __name__ == '__main__':

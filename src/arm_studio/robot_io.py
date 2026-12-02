@@ -47,6 +47,8 @@ class RobotIO:
                 0.0, 0.0, arm.ground_z_in_flat_body(rs))[2],
             'gripper_open_pct': m.gripper_open_percentage,
             'holding': m.is_gripper_holding_item,
+            # Unknown counts as not stowed: an extra stow before sitting is harmless.
+            'arm_stowed': m.stow_state == robot_state_pb2.ManipulatorState.STOWSTATE_STOWED,
             'force': (f.x, f.y, f.z),
             'powered_on': rs.power_state.motor_power_state == robot_state_pb2.PowerState.STATE_ON,
             'estopped': any(e['estopped'] for e in estops),
@@ -79,9 +81,11 @@ class RobotIO:
 
     # --- motion --------------------------------------------------------------
 
-    def move_to_target(self, p_odom, c, *, clearance_m, object_offset_m) -> dict:
-        return arm.move_to_target(self.robot, p_odom, c, clearance_m=clearance_m,
-                                  object_offset_m=object_offset_m)
+    def move_to_target(self, p_odom, c, *, body_height, clearance_m, object_offset_m,
+                       stop_event=None) -> dict:
+        return arm.move_to_target(self.robot, p_odom, c, body_height=body_height,
+                                  clearance_m=clearance_m, object_offset_m=object_offset_m,
+                                  stop_event=stop_event)
 
     def contact_along_axis(self, *, max_travel_m, contact_n, body_height, stop_event) -> dict:
         return arm.contact_along_axis(self.robot, max_travel_m=max_travel_m, contact_n=contact_n,
@@ -98,16 +102,16 @@ class RobotIO:
         up = SE3Pose(now.x, now.y, now.z + dz, now.rot)
         arm.move_hand(self.robot, up, body_height=body_height, seconds=1.5)
 
-    def _arm_named(self, cmd_fn, body_height):
+    def _arm_named(self, cmd_fn, body_height) -> bool:
         cmd = cmd_fn(build_on_command=RobotCommandBuilder.synchro_stand_command(
             body_height=body_height))
-        block_until_arm_arrives(self.cmd, self.cmd.robot_command(cmd), timeout_sec=6)
+        return bool(block_until_arm_arrives(self.cmd, self.cmd.robot_command(cmd), timeout_sec=6))
 
-    def stow(self, *, body_height) -> None:
-        self._arm_named(RobotCommandBuilder.arm_stow_command, body_height)
+    def stow(self, *, body_height) -> bool:
+        return self._arm_named(RobotCommandBuilder.arm_stow_command, body_height)
 
-    def ready(self, *, body_height) -> None:
-        self._arm_named(RobotCommandBuilder.arm_ready_command, body_height)
+    def ready(self, *, body_height) -> bool:
+        return self._arm_named(RobotCommandBuilder.arm_ready_command, body_height)
 
     def stand(self, height) -> None:
         self.cmd.robot_command(RobotCommandBuilder.synchro_stand_command(body_height=height))

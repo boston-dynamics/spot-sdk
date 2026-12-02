@@ -132,10 +132,14 @@ function renderState() {
   $('ind-motion').textContent = ms;
 
   $('banner-estop').hidden = !st.own_estop;
-  const estopWhy = mine ? null : 'take control first';
-  $('btn-estop-settle').disabled = $('btn-estop-cut').disabled = !!estopWhy;
-  $('btn-estop-allow').disabled = !!estopWhy || !st.estop_cut;
-  $('btn-estop-allow').title = estopWhy || (st.estop_cut ? 'Release the e-stop after a cut' : 'only after a cut');
+  // Settle / Hard cut work whenever this app is the e-stop, with or without control
+  // (after Release or a lost lease it may be the only e-stop). Allow needs control.
+  $('btn-estop-settle').disabled = $('btn-estop-cut').disabled = !st.own_estop;
+  const cutNow = st.estop_cut || st.estopped;
+  const allowWhy = !st.own_estop ? 'app is not the e-stop'
+    : (!mine ? 'take control first' : (cutNow ? null : 'only after a cut'));
+  $('btn-estop-allow').disabled = !!allowWhy;
+  $('btn-estop-allow').title = allowWhy || 'Release the e-stop after a cut';
   $('banner-lease').hidden = !st.banner;
   $('banner-lease').textContent = st.banner || '';
   $('banner-readonly').hidden = !(st.mode === 'control' && !mine);
