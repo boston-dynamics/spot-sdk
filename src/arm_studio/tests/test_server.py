@@ -295,3 +295,37 @@ def test_put_tasks_and_bad_file(env):
     tasks_path.write_text('{not json')
     r = client.get('/api/tasks')
     assert r.status_code == 500 and 'detail' in r.json()
+
+
+def test_estop_endpoints_need_token(env):
+    client, _, _, _ = env
+    for a in ('settle', 'cut', 'allow'):
+        r = client.post(f'/api/estop/{a}')
+        assert r.status_code == 409 and 'not in control' in r.json()['detail']
+
+
+def test_estop_endpoints_409_when_not_own_estop(env):
+    client, _, _, _ = env
+    hdr = take(client)
+    for a in ('settle', 'cut', 'allow'):
+        r = client.post(f'/api/estop/{a}', headers=hdr)
+        assert r.status_code == 409 and r.json()['detail'] == 'app is not the e-stop'
+
+
+def test_estop_endpoints_call_keepalive(env):
+    client, app, _, _ = env
+    FakeKeepAlive.instances.clear()
+    r = client.post('/api/control/take', json={'own_estop': True})
+    assert r.status_code == 200, r.text
+    hdr = {H: r.json()['token']}
+    ka = app.state.session._estop_keepalive
+    assert client.get('/api/state').json()['estop_cut'] is False
+    assert client.post('/api/estop/settle', headers=hdr).status_code == 200
+    assert ka.cut and not ka.hard_cut
+    assert client.get('/api/state').json()['estop_cut'] is True
+    assert client.post('/api/estop/cut', headers=hdr).status_code == 200
+    assert ka.hard_cut
+    ka.allowed = False
+    assert client.post('/api/estop/allow', headers=hdr).status_code == 200
+    assert ka.allowed
+    assert client.get('/api/state').json()['estop_cut'] is False

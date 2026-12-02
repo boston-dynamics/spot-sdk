@@ -16,16 +16,12 @@
 </head>
 <body>
 <header>
+ <div class="hdr-main">
   <span id="mode-pill" class="pill">Observe ●</span>
   <button id="btn-take">Take control</button>
   <button id="btn-release" hidden>Release</button>
-  <label id="own-estop-label" title="Register this app as an e-stop endpoint (only when no other endpoint, e.g. the tablet, is active)">
+  <label id="own-estop-label" title="Register this app as the e-stop — only allowed when no other e-stop (e.g. tablet) is connected">
     <input type="checkbox" id="own-estop"> own e-stop</label>
-  <span id="take-confirm" class="confirm" hidden>
-    Another tab has control.
-    <button id="btn-take-force" class="warn">Take over</button>
-    <button id="btn-take-cancel">Cancel</button>
-  </span>
   <span id="header-msg" class="msg"></span>
   <span class="spacer"></span>
   <span class="stat">Power <span id="ind-power" class="dot">●</span></span>
@@ -33,11 +29,23 @@
   <span class="stat">Battery <span id="ind-battery">–</span></span>
   <span class="stat">lease: <span id="ind-lease">–</span></span>
   <span class="stat">motion: <span id="ind-motion">idle</span></span>
+ </div>
   <button id="btn-stop" class="stop" title="Stop (Space)">■ STOP</button>
 </header>
 <div id="banners">
   <div id="banner-conn" class="banner err" hidden></div>
-  <div id="banner-estop" class="banner warn" hidden>App is the e-stop — it stays registered until the server exits (then the robot sits and power is cut).</div>
+  <div id="take-confirm" class="banner info confirm-bar" hidden>
+    Another tab has control.
+    <button id="btn-take-force" class="warn">Take over</button>
+    <button id="btn-take-cancel">Cancel</button>
+  </div>
+  <div id="banner-estop" class="banner warn estop-bar" hidden>
+    <span>App is the e-stop — it stays registered until the server exits (then the robot sits and power is cut).</span>
+    <button id="btn-estop-settle" class="estop-settle" title="Robot sits, then motor power is cut">Settle then cut</button>
+    <button id="btn-estop-cut" class="estop-cut" title="Cut motor power immediately (robot drops)">Hard cut</button>
+    <button id="btn-estop-allow" class="estop-allow" title="Release the e-stop after a cut">Allow</button>
+    <span id="estop-msg" class="msg"></span>
+  </div>
   <div id="banner-lease" class="banner err" hidden></div>
   <div id="banner-readonly" class="banner info" hidden>Controlled by another tab — this tab is read-only.</div>
 </div>

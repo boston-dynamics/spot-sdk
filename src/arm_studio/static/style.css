@@ -21,8 +21,9 @@ input[type=number] { width: 100%; }
 .msg.ok { color: #68d391; }
 .msg.err { color: #fc8181; }
 
-header { display: flex; gap: 0.6rem; align-items: center; padding: 0.45rem 0.8rem; background: #232830;
-         border-bottom: 1px solid #333; flex-wrap: wrap; }
+header { display: flex; gap: 0.6rem; align-items: flex-start; padding: 0.45rem 0.8rem; background: #232830;
+         border-bottom: 1px solid #333; flex-wrap: nowrap; }
+.hdr-main { flex: 1; min-width: 0; display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
 header label { font-size: 12px; color: #a0aec0; display: flex; align-items: center; gap: 0.3rem; }
 .spacer { flex: 1; }
 .stat { font-size: 12px; color: #a0aec0; font-family: ui-monospace, monospace; }
@@ -35,13 +36,22 @@ header label { font-size: 12px; color: #a0aec0; display: flex; align-items: cent
 .dot.bad { color: #fc8181; }
 .confirm { display: inline-flex; gap: 0.4rem; align-items: center; background: #3c2a12; padding: 0.2rem 0.5rem;
            border-radius: 4px; color: #fbd38d; font-size: 12px; }
-button.stop { background: #c53030; font-weight: bold; font-size: 14px; padding: 0.45rem 1.1rem; }
+button.stop { background: #c53030; font-weight: bold; font-size: 14px; padding: 0.45rem 1.1rem;
+              margin-left: auto; flex-shrink: 0; white-space: nowrap; }
 button.stop:hover { background: #e53e3e; }
 
 .banner { padding: 0.35rem 1rem; font-size: 12px; font-weight: bold; }
 .banner.err { background: #742a2a; }
 .banner.warn { background: #7b341e; }
 .banner.info { background: #2a4365; }
+.confirm-bar, .estop-bar { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+.estop-bar .msg { margin: 0; }
+button.estop-settle { background: #c05621; }
+button.estop-settle:hover { background: #dd6b20; }
+button.estop-cut { background: #9b2c2c; }
+button.estop-cut:hover { background: #c53030; }
+button.estop-allow { background: #2f855a; }
+button.estop-allow:hover { background: #38a169; }
 
 main { flex: 1; display: flex; min-height: 0; }
 #left { flex: 1; display: flex; flex-direction: column; min-width: 0; }

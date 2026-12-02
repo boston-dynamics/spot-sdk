@@ -76,6 +76,7 @@ class LiveSession:
         self._estop_endpoint = None
         self._estop_keepalive = None
         self.own_estop = False
+        self.estop_cut = False      # own e-stop: cut (settle/hard) since the last allow
         self.banner = ''
         self.lease_owner = ''
         self._stop = threading.Event()
@@ -170,9 +171,20 @@ class LiveSession:
             self.banner = f'Control lost: lease taken by {owner or "unknown"}'
         self._finish_release(ka, lease, return_it=False)
 
+    def estop_action(self, action: str) -> None:
+        """Own e-stop only: 'settle' (settle_then_cut), 'cut' (hard stop) or 'allow'."""
+        fn_name = {'settle': 'settle_then_cut', 'cut': 'stop', 'allow': 'allow'}[action]
+        with self.lock:
+            ka = self._estop_keepalive
+            if not self.own_estop or ka is None:
+                raise ControlError('app is not the e-stop')
+        getattr(ka, fn_name)()      # RPC outside the lock
+        with self.lock:
+            self.estop_cut = action != 'allow'
+
     def status(self) -> dict:
         with self.lock:
-            return {'mode': self._mode, 'own_estop': self.own_estop,
+            return {'mode': self._mode, 'own_estop': self.own_estop, 'estop_cut': self.estop_cut,
                     'lease_owner': self.lease_owner, 'banner': self.banner}
 
     def start_watch(self, interval_s: float = 1.0) -> None:
@@ -203,3 +215,4 @@ class LiveSession:
                     LOG.exception('estop keepalive shutdown failed')
                 self._estop_keepalive = None
                 self.own_estop = False
+                self.estop_cut = False

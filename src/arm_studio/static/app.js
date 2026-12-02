@@ -132,6 +132,10 @@ function renderState() {
   $('ind-motion').textContent = ms;
 
   $('banner-estop').hidden = !st.own_estop;
+  const estopWhy = mine ? null : 'take control first';
+  $('btn-estop-settle').disabled = $('btn-estop-cut').disabled = !!estopWhy;
+  $('btn-estop-allow').disabled = !!estopWhy || !st.estop_cut;
+  $('btn-estop-allow').title = estopWhy || (st.estop_cut ? 'Release the e-stop after a cut' : 'only after a cut');
   $('banner-lease').hidden = !st.banner;
   $('banner-lease').textContent = st.banner || '';
   $('banner-readonly').hidden = !(st.mode === 'control' && !mine);
@@ -223,6 +227,15 @@ $('btn-take-cancel').addEventListener('click', () => { $('take-confirm').hidden 
 $('btn-release').addEventListener('click', release);
 $('btn-stop').addEventListener('click', stop);
 
+async function estop(action, okText) {
+  const r = await api('POST', `/api/estop/${action}`);
+  setMsg('estop-msg', r.ok ? okText : r.detail, r.ok ? 'ok' : 'err');
+  pollState();
+}
+$('btn-estop-settle').addEventListener('click', () => estop('settle', 'settle then cut sent'));
+$('btn-estop-cut').addEventListener('click', () => estop('cut', 'power cut'));
+$('btn-estop-allow').addEventListener('click', () => estop('allow', 'e-stop released'));
+
 // --- actions -----------------------------------------------------------------------
 
 async function act(path, body, okText) {
@@ -282,14 +295,17 @@ document.addEventListener('keydown', e => {
   if (e.code === 'Space') {
     if (typingIn(e.target)) return;           // let names contain spaces
     e.preventDefault();                       // don't "click" a focused button
-    stop();
+    if (!e.repeat) stop();                    // one STOP per press, not per auto-repeat
     return;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const t = e.target;
   if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
   const k = KEYS[e.key.toLowerCase()];
-  if (k && youControl()) { e.preventDefault(); jog(k[0], k[1]); }
+  if (!k) return;
+  e.preventDefault();
+  if (e.repeat || !youControl()) return;     // one jog per key press; holding does not stream
+  jog(k[0], k[1]);
 });
 document.addEventListener('keyup', e => { if (e.code === 'Space' && !typingIn(e.target)) e.preventDefault(); });
 

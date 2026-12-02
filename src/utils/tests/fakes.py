@@ -79,6 +79,7 @@ class FakeKeepAlive:
         self.shut = False
         self.allowed = False
         self.cut = False
+        self.hard_cut = False
         FakeKeepAlive.instances.append(self)
 
     def shutdown(self):
@@ -89,6 +90,9 @@ class FakeKeepAlive:
 
     def settle_then_cut(self):
         self.cut = True
+
+    def stop(self):
+        self.hard_cut = True
 
 
 class FakeEstopEndpoint:

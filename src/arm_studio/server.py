@@ -255,6 +255,28 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             raise HTTPException(502, f'stop failed: {type(e).__name__}: {e}') from e
         return {'ok': True}
 
+    def _estop(action: str, request: Request):
+        try:
+            session.require_control(request.headers.get(TOKEN_HEADER))
+            session.estop_action(action)
+        except ControlError as e:
+            raise HTTPException(409, str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'estop {action} failed: {type(e).__name__}: {e}') from e
+        return {'ok': True}
+
+    @app.post('/api/estop/settle')
+    def post_estop_settle(request: Request):
+        return _estop('settle', request)
+
+    @app.post('/api/estop/cut')
+    def post_estop_cut(request: Request):
+        return _estop('cut', request)
+
+    @app.post('/api/estop/allow')
+    def post_estop_allow(request: Request):
+        return _estop('allow', request)
+
     # --- motion --------------------------------------------------------------------
 
     @app.post('/api/arm/move')
