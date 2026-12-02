@@ -102,7 +102,8 @@ def place_object(robot, p: PlaceParams, *, release: bool = True) -> dict:
     cmd_client, state_client = _clients(robot)
     floor = p.surface_height_m < 0.3
     body_height = FLOOR_BODY_HEIGHT_M if floor else 0.0
-    stand_cmd = arm.stand_cmd_for(p.surface_height_m)
+    # Stands at 0.0 (or crouches for low surfaces) regardless of the current height.
+    stand_cmd = arm.stand_cmd_for(p.surface_height_m, current_body_height=0.0)
     cmd_client.robot_command(stand_cmd)
     time.sleep(1.5)
 

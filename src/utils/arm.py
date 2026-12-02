@@ -29,6 +29,7 @@ MIN_HAND_ABOVE_GROUND_M = 0.03   # hard floor for the hand frame origin
 MAX_REACH_M = 0.95
 CROUCH_BELOW_M = 0.3             # targets lower than this -> crouch
 CROUCH_BODY_HEIGHT_M = -0.15
+STAND_SETTLE_S = 1.5             # wait after the stand/crouch before reading the pose
 
 JOG_MAX_M = 0.05
 JOG_MAX_DEG = 10.0
@@ -105,7 +106,8 @@ def hover_and_final(p: np.ndarray, q: Quat, clearance_m: float,
 def reach_problem(p_odom, odom_T_body: SE3Pose, ground_z_odom: float) -> Optional[str]:
     """None if the target is reachable, else a human-readable reason."""
     p = np.asarray(p_odom, dtype=float)
-    if p[2] - ground_z_odom < MIN_HAND_ABOVE_GROUND_M:
+    # 1e-9: a point clamped to exactly ground + MIN (contact_end_point) must not fail on rounding.
+    if p[2] - ground_z_odom < MIN_HAND_ABOVE_GROUND_M - 1e-9:
         return (f'target is {p[2] - ground_z_odom:.2f} m above ground; hand must stay '
                 f'at least {MIN_HAND_ABOVE_GROUND_M:.2f} m above the ground')
     # odom is gravity aligned, so horizontal distance from the body origin is hypot(dx, dy).
@@ -129,6 +131,13 @@ def classify_orientation(q: Quat, body_yaw: float, tol_deg: float = 15) -> tuple
         psi = math.atan2(axis[1], axis[0])
         return 'sideways', _wrap_deg(math.degrees(psi - body_yaw))
     return 'other', 0.0
+
+
+def contact_end_point(start_p, axis, max_travel_m: float, ground_z: float) -> np.ndarray:
+    """End of a contact advance: start + axis*max_travel, z kept >= ground + MIN_HAND_ABOVE_GROUND_M."""
+    end = np.asarray(start_p, dtype=float) + np.asarray(axis, dtype=float) * max_travel_m
+    end[2] = max(end[2], ground_z + MIN_HAND_ABOVE_GROUND_M)
+    return end
 
 
 def move_duration(dist_m: float) -> float:
@@ -189,9 +198,19 @@ def _hand_in_odom(state) -> SE3Pose:
         state.kinematic_state.transforms_snapshot, ODOM, frame_helpers.HAND_FRAME_NAME)
 
 
-def move_to_target(robot, p_odom, c: Constraint, *, clearance_m: float = 0.10,
-                   object_offset_m: float = 0.05) -> dict:
-    """Move to the hover pose above/before the target. Ends at hover."""
+def _stopped(stop_event) -> bool:
+    return stop_event is not None and stop_event.is_set()
+
+
+def move_to_target(robot, p_odom, c: Constraint, *, body_height: float,
+                   clearance_m: float = 0.10, object_offset_m: float = 0.05,
+                   stop_event=None) -> dict:
+    """Move to the hover pose above/before the target. Ends at hover.
+
+    `body_height` is the current stand height; it is kept unless the target is lower
+    than CROUCH_BELOW_M above ground (then the robot crouches). A set `stop_event`
+    ends the move before any further command is sent ({'ok': False, 'reason': 'stopped'}).
+    """
     cmd_client, state_client = _clients(robot)
     p = np.asarray(p_odom, dtype=float)
     state = state_client.get_robot_state()
@@ -199,10 +218,16 @@ def move_to_target(robot, p_odom, c: Constraint, *, clearance_m: float = 0.10,
     odom_T_fb = frame_helpers.get_a_tform_b(snap, ODOM, FLAT_BODY)
     ground_odom = odom_T_fb.transform_point(0.0, 0.0, ground_z_in_flat_body(state))[2]
     height = float(p[2] - ground_odom)
-    body_height = CROUCH_BODY_HEIGHT_M if height < CROUCH_BELOW_M else 0.0
+    bh = CROUCH_BODY_HEIGHT_M if height < CROUCH_BELOW_M else body_height
+    stopped = {'ok': False, 'reason': 'stopped', 'body_height': bh}
 
-    cmd_client.robot_command(stand_cmd_for(height))
-    time.sleep(1.5)
+    if _stopped(stop_event):
+        return stopped
+    cmd_client.robot_command(stand_cmd_for(height, current_body_height=body_height))
+    if stop_event is None:
+        time.sleep(STAND_SETTLE_S)
+    elif stop_event.wait(STAND_SETTLE_S):
+        return stopped
     state = state_client.get_robot_state()
     snap = state.kinematic_state.transforms_snapshot
     odom_T_body = frame_helpers.get_a_tform_b(snap, ODOM, frame_helpers.BODY_FRAME_NAME)
@@ -216,16 +241,22 @@ def move_to_target(robot, p_odom, c: Constraint, *, clearance_m: float = 0.10,
     hover, final = hover_and_final(p, q, clearance_m, object_offset_m)
     cur = _hand_in_odom(state)
     dist = float(np.linalg.norm(hover - np.array([cur.x, cur.y, cur.z])))
-    arrived = move_hand(robot, SE3Pose(hover[0], hover[1], hover[2], q), body_height=body_height,
+    if _stopped(stop_event):
+        return stopped
+    arrived = move_hand(robot, SE3Pose(hover[0], hover[1], hover[2], q), body_height=bh,
                         seconds=move_duration(dist))
     return {'ok': bool(arrived), 'reason': None if arrived else 'arm did not arrive at hover',
-            'hover': hover.tolist(), 'final': final.tolist(), 'body_height': body_height}
+            'hover': hover.tolist(), 'final': final.tolist(), 'body_height': bh}
 
 
 def contact_along_axis(robot, *, max_travel_m: float, contact_n: float = 8.0,
                        speed_mps: float = 0.04, body_height: float = 0.0,
                        stop_event=None) -> dict:
-    """Advance the hand along its +x axis until force contact or max travel."""
+    """Advance the hand along its +x axis until force contact or max travel.
+
+    On contact or the end of the trajectory the hand holds where it is. A set
+    `stop_event` ends it without any further command, so STOP stays the last one.
+    """
     cmd_client, state_client = _clients(robot)
     baseline = _force_baseline(state_client)
     LOG.info('force baseline (hand frame): %s', tuple(round(v, 2) for v in baseline))
@@ -237,17 +268,18 @@ def contact_along_axis(robot, *, max_travel_m: float, contact_n: float = 8.0,
     ground_odom = odom_T_fb.transform_point(0.0, 0.0, ground_z_in_flat_body(state))[2]
     axis = gripper_axis(start.rot)
     start_p = np.array([start.x, start.y, start.z])
-    end_p = start_p + axis * max_travel_m
-    end_p[2] = max(end_p[2], ground_odom + MIN_HAND_ABOVE_GROUND_M)
+    end_p = contact_end_point(start_p, axis, max_travel_m, ground_odom)
     travel = float(np.linalg.norm(end_p - start_p))
     seconds = max(1.0, travel / speed_mps)
+    if _stopped(stop_event):       # STOP during the ~0.5 s baseline: send nothing
+        return {'contact': False, 'max_force_delta_n': 0.0, 'travel_m': 0.0, 'stopped': True}
     cmd_id = _send_hand(cmd_client, SE3Pose(end_p[0], end_p[1], end_p[2], start.rot),
                         body_height, seconds, None)
 
     contact, max_delta = False, 0.0
     deadline = time.time() + seconds + 2.0
     while time.time() < deadline:
-        if stop_event is not None and stop_event.is_set():
+        if _stopped(stop_event):
             break
         st = state_client.get_robot_state()
         d = force_delta(st.manipulator_state.estimated_end_effector_force_in_hand, baseline)
@@ -263,10 +295,13 @@ def contact_along_axis(robot, *, max_travel_m: float, contact_n: float = 8.0,
         time.sleep(0.05)
 
     now = _hand_in_odom(state_client.get_robot_state())
-    # Hold at the current pose (stops the descent / ends a stopped motion).
-    _send_hand(cmd_client, now, body_height, 0.5, None)
+    stopped = _stopped(stop_event)
+    if not stopped:
+        # Hold at the current pose (ends the advance). Never after STOP: STOP stays last.
+        _send_hand(cmd_client, now, body_height, 0.5, None)
     moved = float(np.linalg.norm(np.array([now.x, now.y, now.z]) - start_p))
-    return {'contact': contact, 'max_force_delta_n': max_delta, 'travel_m': moved}
+    return {'contact': contact, 'max_force_delta_n': max_delta, 'travel_m': moved,
+            'stopped': stopped}
 
 
 def clamp_jog(dx: float, dy: float, dz: float, dangle_deg: float) -> tuple[float, float, float, float]:
