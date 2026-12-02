@@ -74,14 +74,16 @@ def orientation_quat(c: Constraint, body_yaw: float) -> Quat:
     """World (odom) frame hand rotation for a constraint.
 
     top_down: hand +x = world -z; angle_deg = jaw rotation about world z relative to
-    body yaw (0 = jaws open left/right). sideways: hand +x horizontal at yaw
+    body yaw (0 = jaws, which open along hand z, point left/right). sideways: hand +x horizontal at yaw
     body_yaw + angle_deg, roll 0.
     """
     if c.mode not in MODES:
         raise ValueError(f'unknown mode {c.mode!r}; expected one of {MODES}')
     yaw = Quat.from_yaw(body_yaw + math.radians(c.angle_deg))
     if c.mode == 'top_down':
-        return yaw * Quat.from_pitch(math.pi / 2)
+        # pitch +90 points hand +x down; roll +90 about hand x then puts the jaw-opening
+        # axis (hand z) along body left/right at angle 0.
+        return yaw * Quat.from_pitch(math.pi / 2) * Quat.from_roll(math.pi / 2)
     return yaw
 
 
@@ -106,10 +108,11 @@ def reach_problem(p_odom, odom_T_body: SE3Pose, ground_z_odom: float) -> Optiona
     if p[2] - ground_z_odom < MIN_HAND_ABOVE_GROUND_M:
         return (f'target is {p[2] - ground_z_odom:.2f} m above ground; hand must stay '
                 f'at least {MIN_HAND_ABOVE_GROUND_M:.2f} m above the ground')
-    pb = odom_T_body.inverse().transform_point(float(p[0]), float(p[1]), float(p[2]))
-    dist = float(np.linalg.norm(pb))
+    # odom is gravity aligned, so horizontal distance from the body origin is hypot(dx, dy).
+    dist = math.hypot(float(p[0]) - odom_T_body.x, float(p[1]) - odom_T_body.y)
     if dist > MAX_REACH_M:
-        return f'target is {dist:.2f} m from the body; max reach is {MAX_REACH_M:.2f} m'
+        return (f'target is {dist:.2f} m horizontally from the body; '
+                f'max reach is {MAX_REACH_M:.2f} m')
     return None
 
 
@@ -120,7 +123,7 @@ def classify_orientation(q: Quat, body_yaw: float, tol_deg: float = 15) -> tuple
     tol = math.radians(tol_deg)
     if axis[2] < -math.cos(tol):
         hand_y = m[:, 1]
-        psi = math.atan2(-hand_y[0], hand_y[1])
+        psi = math.atan2(hand_y[1], hand_y[0])
         return 'top_down', _wrap_deg(math.degrees(psi - body_yaw))
     if abs(axis[2]) < math.sin(tol):
         psi = math.atan2(axis[1], axis[0])
@@ -266,19 +269,44 @@ def contact_along_axis(robot, *, max_travel_m: float, contact_n: float = 8.0,
     return {'contact': contact, 'max_force_delta_n': max_delta, 'travel_m': moved}
 
 
+def clamp_jog(dx: float, dy: float, dz: float, dangle_deg: float) -> tuple[float, float, float, float]:
+    """Clamp the translation vector norm to JOG_MAX_M and the angle to JOG_MAX_DEG."""
+    n = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if n > JOG_MAX_M:
+        k = JOG_MAX_M / n
+        dx, dy, dz = dx * k, dy * k, dz * k
+    return dx, dy, dz, max(-JOG_MAX_DEG, min(JOG_MAX_DEG, dangle_deg))
+
+
+def jog_target(fb_T_hand: SE3Pose, ground_fb: float, dx: float, dy: float, dz: float,
+               dangle_deg: float) -> SE3Pose:
+    """New hand pose in flat_body: clamped delta, rotated about z, z kept above ground."""
+    dx, dy, dz, dangle_deg = clamp_jog(dx, dy, dz, dangle_deg)
+    z = max(fb_T_hand.z + dz, ground_fb + MIN_HAND_ABOVE_GROUND_M)
+    return SE3Pose(fb_T_hand.x + dx, fb_T_hand.y + dy, z,
+                   Quat.from_yaw(math.radians(dangle_deg)) * fb_T_hand.rot)
+
+
 def jog(robot, dx: float = 0.0, dy: float = 0.0, dz: float = 0.0, dangle_deg: float = 0.0, *,
         body_height: float = 0.0) -> None:
-    """Nudge the hand by flat_body deltas (clamped to 0.05 m / 10 deg); angle about world z."""
+    """Nudge the hand by flat_body deltas (vector clamped to 0.05 m, 10 deg about z).
+
+    Raises ValueError if the result is unreachable.
+    """
     cmd_client, state_client = _clients(robot)
-    clamp = lambda v, m: max(-m, min(m, v))  # noqa: E731
-    dx, dy, dz = (clamp(v, JOG_MAX_M) for v in (dx, dy, dz))
-    dangle = math.radians(clamp(dangle_deg, JOG_MAX_DEG))
-    snap = state_client.get_robot_state().kinematic_state.transforms_snapshot
+    state = state_client.get_robot_state()
+    snap = state.kinematic_state.transforms_snapshot
     odom_T_fb = frame_helpers.get_a_tform_b(snap, ODOM, FLAT_BODY)
+    odom_T_body = frame_helpers.get_a_tform_b(snap, ODOM, frame_helpers.BODY_FRAME_NAME)
     fb_T_hand = frame_helpers.get_a_tform_b(snap, FLAT_BODY, frame_helpers.HAND_FRAME_NAME)
-    fb_T_new = SE3Pose(fb_T_hand.x + dx, fb_T_hand.y + dy, fb_T_hand.z + dz,
-                       Quat.from_yaw(dangle) * fb_T_hand.rot)
-    _send_hand(cmd_client, odom_T_fb * fb_T_new, body_height, 0.6, None)
+    ground_fb = ground_z_in_flat_body(state)
+    odom_T_new = odom_T_fb * jog_target(fb_T_hand, ground_fb, dx, dy, dz, dangle_deg)
+    ground_odom = odom_T_fb.transform_point(0.0, 0.0, ground_fb)[2]
+    problem = reach_problem(np.array([odom_T_new.x, odom_T_new.y, odom_T_new.z]),
+                            odom_T_body, ground_odom)
+    if problem:
+        raise ValueError(problem)
+    _send_hand(cmd_client, odom_T_new, body_height, 0.6, None)
 
 
 def set_gripper(robot, open_: bool) -> None:

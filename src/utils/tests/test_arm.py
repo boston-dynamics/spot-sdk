@@ -8,23 +8,25 @@ from utils import arm
 from utils.arm import Constraint
 
 
-def _hand_y(q):
-    return q.to_matrix()[:, 1]
-
-
 def test_top_down_axis_points_down():
     q = arm.orientation_quat(Constraint('top_down', 30), body_yaw=0.7)
     assert arm.gripper_axis(q) == pytest.approx((0, 0, -1), abs=1e-9)
 
 
+def _hand_z(q):
+    return q.to_matrix()[:, 2]
+
+
 def test_top_down_angle_rotates_jaws():
-    y0 = _hand_y(arm.orientation_quat(Constraint('top_down', 0), 0.0))
-    y90 = _hand_y(arm.orientation_quat(Constraint('top_down', 90), 0.0))
-    assert abs(y0[1]) == pytest.approx(1.0, abs=1e-9) and y0[0] == pytest.approx(0, abs=1e-9)
-    ang = math.atan2(y90[1], y90[0]) - math.atan2(y0[1], y0[0])
-    assert math.cos(ang) == pytest.approx(math.cos(math.pi / 2), abs=1e-9)
+    # Jaws open along hand z.
+    z0 = _hand_z(arm.orientation_quat(Constraint('top_down', 0), 0.0))
+    z90 = _hand_z(arm.orientation_quat(Constraint('top_down', 90), 0.0))
+    assert abs(z0[1]) == pytest.approx(1.0, abs=1e-9) and z0[0] == pytest.approx(0, abs=1e-9)
+    assert z0[2] == pytest.approx(0, abs=1e-9)
+    ang = math.atan2(z90[1], z90[0]) - math.atan2(z0[1], z0[0])
+    assert math.cos(ang) == pytest.approx(0.0, abs=1e-9)
     assert abs(math.sin(ang)) == pytest.approx(1.0, abs=1e-9)
-    assert y90[2] == pytest.approx(0, abs=1e-9)
+    assert z90[2] == pytest.approx(0, abs=1e-9)
 
 
 def test_sideways_heading():
@@ -72,3 +74,28 @@ def test_classify_other():
 def test_move_duration():
     assert arm.move_duration(0.1) == 1.5
     assert arm.move_duration(1.0) == pytest.approx(4.0)
+
+
+def test_reach_is_horizontal():
+    body = SE3Pose(0, 0, 0.37, Quat())
+    assert arm.reach_problem(np.array([0.9, 0, 0.03]), body, 0.0) is None
+
+
+def test_reach_with_yaw_and_offset():
+    body = SE3Pose(2, 1, 0.5, Quat.from_yaw(math.pi / 2))
+    assert arm.reach_problem(np.array([2, 1.9, 0.5]), body, 0.0) is None
+    assert 'reach' in arm.reach_problem(np.array([2, 2.0, 0.5]), body, 0.0)
+
+
+def test_clamp_jog_norm_and_angle():
+    dx, dy, dz, da = arm.clamp_jog(0.05, 0.05, 0.05, 30)
+    assert math.sqrt(dx * dx + dy * dy + dz * dz) == pytest.approx(0.05)
+    assert da == 10.0
+    assert arm.clamp_jog(0.01, 0, 0, -3) == (0.01, 0, 0, -3)
+    assert arm.clamp_jog(0, 0, 0, -30)[3] == -10.0
+
+
+def test_jog_target_ground_clamp():
+    hand = SE3Pose(0.7, 0, -0.45, Quat())  # ground at -0.5 -> 0.05 above
+    t = arm.jog_target(hand, -0.5, 0, 0, -0.05, 0)
+    assert t.z == pytest.approx(-0.47)
