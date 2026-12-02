@@ -242,7 +242,7 @@ def test_jog_keeps_hand_above_ground():
 
 
 def test_jog_unreachable_raises_without_command():
-    spot = FakeSpot(SE3Pose(0.93, 0, 0.6, TOP_DOWN))
+    spot = FakeSpot(SE3Pose(1.25, 0, 0.6, TOP_DOWN))   # past the arm base + 0.98 m after +5 cm
     with pytest.raises(ValueError, match='reach'):
         arm.jog(spot, dx=0.05)
     assert spot.cmd.cmds == []

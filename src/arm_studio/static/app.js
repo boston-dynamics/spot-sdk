@@ -13,10 +13,16 @@ const HANDCAM_MS = 500;      // 2 Hz
 const JOG_DEG = 5;
 
 let st = null;               // last /api/state
-let target = null;           // [x, y, z] odom, or null
-let preview = null;          // {p, q, hover, final, problem, angle}
+const DRAFT_FWD_M = 0.7, DRAFT_H_M = 0.5;   // where "Marker" puts a new marker (body-relative)
 
-const scene = new Scene3D($('view3d'), { onPick: p => setTarget(p) });
+let target = null;           // committed [x, y, z] odom, or null
+let draft = null;            // marker being dragged (not yet committed), or null
+let preview = null;          // {p, q, hover, final, problem, angle, draft}
+
+const scene = new Scene3D($('view3d'), {
+  onPick: p => setDraft(p),
+  onDraftMove: p => { draft = p; fillInputs(p); updatePreview(); },
+});
 
 function setMsg(id, text, cls) {
   const e = $(id);
@@ -60,24 +66,47 @@ function params() {
   };
 }
 
-function setTarget(p) {
-  target = p ? p.slice() : null;
-  if (target && st) {
-    $('tgt-x').value = target[0].toFixed(3);
-    $('tgt-y').value = target[1].toFixed(3);
-    $('tgt-h').value = (target[2] - st.ground_z_odom).toFixed(3);
-  } else if (!target) {
+function fillInputs(p) {
+  if (p && st) {
+    $('tgt-x').value = p[0].toFixed(3);
+    $('tgt-y').value = p[1].toFixed(3);
+    $('tgt-h').value = (p[2] - st.ground_z_odom).toFixed(3);
+  } else if (!p) {
     ['tgt-x', 'tgt-y', 'tgt-h'].forEach(id => { $(id).value = ''; });
   }
+}
+
+// Committed target (From hand, task load, Commit, Clear). Drops any marker.
+function setTarget(p) {
+  target = p ? p.slice() : null;
+  draft = null;
+  scene.setDraft(null);
+  fillInputs(target);
   setMsg('act-msg', '');
   updatePreview();
+}
+
+// Draggable marker: not used for Move until committed.
+function setDraft(p) {
+  draft = p ? p.slice() : null;
+  scene.setDraft(draft, st ? st.odom_T_body.yaw : 0);
+  fillInputs(draft || target);
+  setMsg('act-msg', draft ? 'drag the marker arrows, then Commit' : '');
+  updatePreview();
+}
+
+function newMarkerPoint() {
+  if (target) return target;
+  const b = st.odom_T_body;
+  return [b.x + DRAFT_FWD_M * Math.cos(b.yaw), b.y + DRAFT_FWD_M * Math.sin(b.yaw), st.ground_z_odom + DRAFT_H_M];
 }
 
 function targetFromInputs() {
   const x = parseFloat($('tgt-x').value), y = parseFloat($('tgt-y').value);
   const h = parseFloat($('tgt-h').value);
   if (!st || [x, y, h].some(Number.isNaN)) return;
-  target = [x, y, st.ground_z_odom + h];
+  const p = [x, y, st.ground_z_odom + h];
+  if (draft) { draft = p; scene.setDraft(draft); } else target = p;
   updatePreview();
 }
 
@@ -85,25 +114,28 @@ function updatePreview() {
   const c = constraintUI();
   $('c-auto-label').hidden = c.mode !== 'sideways';
   $('c-angle').disabled = c.auto;
-  if (!target || !st) {
+  $('btn-target-commit').hidden = $('btn-target-cancel').hidden = !draft;
+  $('btn-target-marker').hidden = !!draft;
+  const p = draft || target;
+  if (!p || !st) {
     preview = null;
     scene.setTarget(null);
-    $('tgt-rel').textContent = 'no target — click the cloud or the hand camera';
+    $('tgt-rel').textContent = 'no target — Marker, or click the cloud / hand camera';
     setMsg('reach-msg', '');
     updateButtons();
     return;
   }
   const body = st.odom_T_body;
-  const angle = c.auto ? autoSidewaysAngle(target, body) : c.angle;
+  const angle = c.auto ? autoSidewaysAngle(p, body) : c.angle;
   if (c.auto) $('c-angle').value = angle.toFixed(1);
   const q = orientationQuat(c.mode, angle, body.yaw);
   const pr = params();
-  const hf = hoverAndFinal(target, q, pr.clearance_m, pr.object_offset_m);
-  const problem = reachProblem(target, body, st.ground_z_odom);
-  preview = { p: target, q, hover: hf.hover, final: hf.final, problem, angle };
+  const hf = hoverAndFinal(p, q, pr.clearance_m, pr.object_offset_m);
+  const problem = reachProblem(p, body, st.ground_z_odom);
+  preview = { p, q, hover: hf.hover, final: hf.final, problem, angle, draft: !!draft };
   scene.setTarget(preview);
-  const rel = odomToBodyRel(target, body, st.ground_z_odom);
-  $('tgt-rel').textContent = `fwd ${rel.forward_m.toFixed(2)}  left ${rel.left_m.toFixed(2)}  ` +
+  const rel = odomToBodyRel(p, body, st.ground_z_odom);
+  $('tgt-rel').textContent = `${draft ? 'marker (not committed)  ' : ''}fwd ${rel.forward_m.toFixed(2)}  left ${rel.left_m.toFixed(2)}  ` +
     `h ${rel.height_m.toFixed(2)} m  (hover h ${(hf.hover[2] - st.ground_z_odom).toFixed(2)})`;
   setMsg('reach-msg', problem ? `Out of reach: ${problem}` : '', problem ? 'err' : '');
   updateButtons();
@@ -160,7 +192,7 @@ function updateButtons() {
   document.querySelectorAll('button.arm').forEach(b => { b.disabled = !!armB; b.title = armB || ''; });
   $('btn-power').disabled = !!ctl || (st && st.powered_on);
   ['btn-stand', 'btn-crouch', 'btn-sit'].forEach(id => { $(id).disabled = !!body; });
-  const moveWhy = armB || (!preview ? 'no target' : preview.problem);
+  const moveWhy = armB || (!preview ? 'no target' : preview.draft ? 'Commit the marker first' : preview.problem);
   $('btn-move').disabled = !!moveWhy;
   $('btn-move').title = moveWhy || 'move to the hover pose above/before the target';
   setMsg('arm-why', armB ? `Arm disabled: ${armB}` : '');
@@ -182,7 +214,7 @@ async function pollState() {
     if (sent && getToken() === sent && !st.you_control) setToken(null);
     scene.setState(st);
     renderState();
-    if (target) updatePreview(); else updateButtons();
+    if (target || draft) updatePreview(); else updateButtons();
     if (tasksPanel) tasksPanel.onState();
   } else {
     $('banner-conn').hidden = false;
@@ -250,7 +282,7 @@ async function act(path, body, okText) {
 }
 
 $('btn-move').addEventListener('click', () => {
-  if (!preview || preview.problem) return;
+  if (!preview || preview.problem || preview.draft) return;
   const c = constraintUI(), pr = params();
   act('/api/arm/move', {
     target: preview.p,
@@ -319,6 +351,13 @@ document.addEventListener('keyup', e => { if (e.code === 'Space' && !typingIn(e.
 document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', updatePreview));
 ['c-angle', 'c-auto', 'c-clearance', 'c-offset'].forEach(id => $(id).addEventListener('input', updatePreview));
 $('btn-target-clear').addEventListener('click', () => setTarget(null));
+$('btn-target-marker').addEventListener('click', () => { if (st) setDraft(newMarkerPoint()); });
+$('btn-target-commit').addEventListener('click', () => {
+  if (!draft) return;
+  setTarget(draft);
+  setMsg('act-msg', 'target committed', 'ok');
+});
+$('btn-target-cancel').addEventListener('click', () => setDraft(null));
 
 // Same as capture: hand position pushed forward along the gripper axis by object_offset.
 $('btn-target-hand').addEventListener('click', () => {
@@ -390,8 +429,8 @@ img.addEventListener('click', async e => {
   const v = (e.clientY - rect.top) / rect.height * img.naturalHeight;
   const r = await api('POST', '/api/target/from_pixel', { u, v });
   if (!r.ok) { setMsg('handcam-msg', r.detail, 'err'); return; }
-  setMsg('handcam-msg', `target from pixel (${u.toFixed(0)}, ${v.toFixed(0)})`, 'ok');
-  setTarget(r.data.p_odom);
+  setMsg('handcam-msg', `marker from pixel (${u.toFixed(0)}, ${v.toFixed(0)})`, 'ok');
+  setDraft(r.data.p_odom);
 });
 
 // --- tasks -----------------------------------------------------------------------------

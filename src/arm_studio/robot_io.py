@@ -43,6 +43,9 @@ class RobotIO:
             'odom_T_flat_body': odom_T_fb,
             'odom_T_hand': frame_helpers.get_a_tform_b(snap, arm.ODOM,
                                                        frame_helpers.HAND_FRAME_NAME),
+            # Foot positions in the body frame, in the robot's order (FL, FR, HL, HR).
+            'feet_body': [(f.foot_position_rt_body.x, f.foot_position_rt_body.y,
+                           f.foot_position_rt_body.z) for f in rs.foot_state],
             'ground_z_odom': odom_T_fb.transform_point(
                 0.0, 0.0, arm.ground_z_in_flat_body(rs))[2],
             'gripper_open_pct': m.gripper_open_percentage,

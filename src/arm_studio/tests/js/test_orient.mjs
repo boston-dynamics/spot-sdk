@@ -34,8 +34,10 @@ close(ax.x, [0, 0, -1], 'top_down x');
 close(ax.z.map(Math.abs), [0, 1, 0], 'top_down z');
 
 const body = { x: 1, y: 2, z: 0.5, yaw: 0.7 };
-assert.equal(reachProblem([1.5, 2, 0.5], body, 0), null);
-assert.ok(/max reach is 0.95 m/.test(reachProblem([3, 2, 0.5], body, 0)));
+// Shoulder = (1 + 0.29 cos 0.7, 2 + 0.29 sin 0.7, 0.69); 1.15 m ahead of the body is in reach.
+const ahead = d => [1 + d * Math.cos(0.7), 2 + d * Math.sin(0.7), 0.69];
+assert.equal(reachProblem(ahead(1.2), body, 0), null);
+assert.ok(/max reach is 0.98 m/.test(reachProblem(ahead(1.3), body, 0)));
 assert.ok(/above ground/.test(reachProblem([1.5, 2, 0.01], body, 0)));
 const rel = { forward_m: 0.75, left_m: -0.2, height_m: 0.74 };
 const p = bodyRelToOdom(rel, body, -0.1);

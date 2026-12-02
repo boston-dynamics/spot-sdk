@@ -87,6 +87,7 @@ class FakeRobotIO:
         return {
             'odom_T_body': body, 'odom_T_flat_body': body, 'odom_T_hand': self.hand,
             'ground_z_odom': 0.0,
+            'feet_body': [(sx * 0.32, sy * 0.17, -self.body_z) for sx in (1, -1) for sy in (1, -1)],
             'gripper_open_pct': 100.0 if self.gripper_open else 0.0, 'holding': False,
             'arm_stowed': self.stowed,
             'force': (0.0, 0.0, 0.0), 'powered_on': self.powered_on,

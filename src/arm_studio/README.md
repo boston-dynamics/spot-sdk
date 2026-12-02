@@ -2,7 +2,9 @@
 
 Browser workspace for Spot's arm (FastAPI backend, three.js frontend, no build
 step). It shows the live hand pose and height, a point cloud of the scene and
-the hand camera. You pick a target by clicking the cloud or the hand image,
+the hand camera, with a simple Spot model (body, legs bent to the real foot
+positions, arm out to the hand). You place a marker by clicking the cloud or the
+hand image (or with "Marker"), drag its arrows into place, and Commit it,
 choose how the hand approaches (top-down or sideways), then Move, Contact, Open
 and Stow. Poses can be saved as body-relative task files and replayed later.
 
@@ -56,8 +58,10 @@ of the current pose) never need a lease.
 
 1. Observe: drive the arm with the tablet to a good pose and watch height and
    orientation in the Live panel, then Save (Capture) it as a task. Or:
-2. Click the point cloud, or the hand-camera image, to set the target. Pick
-   top-down or sideways and an angle (or leave "auto").
+2. Press "Marker" (or click the point cloud or the hand-camera image) to get an
+   orange marker sphere. Drag its arrows (red = forward, green = left, blue = up,
+   1 cm snap) or type x / y / h, then Commit. Move stays disabled until you
+   commit. Pick top-down or sideways and an angle (or leave "auto").
 3. Take control, then Move. The hand stops at a hover point above the target
    (`clearance_m`, 10 cm by default).
 4. Contact: descends along the hand axis until the force change exceeds

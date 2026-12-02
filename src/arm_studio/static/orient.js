@@ -2,7 +2,8 @@
 // Quaternions are {w, x, y, z} (Hamilton product, same as bosdyn math_helpers.Quat).
 // No DOM / three.js here so it can be tested with plain node.
 
-export const MAX_REACH_M = 0.95;
+export const MAX_REACH_M = 0.98;                 // utils/arm.py: sphere around the arm base
+export const SHOULDER_IN_BODY_M = [0.29, 0, 0.19];  // utils/arm.py SHOULDER_IN_BODY_M
 export const MIN_HAND_ABOVE_GROUND_M = 0.03;
 export const SHOULDER_X_M = 0.29;   // server.SHOULDER_X_M (sideways auto heading)
 
@@ -55,6 +56,12 @@ export function hoverAndFinal(p, q, clearanceM, objectOffsetM) {
   return { hover, final };
 }
 
+// arm.shoulder_odom: arm base in odom (body yaw only).
+export function shoulderOdom(body) {
+  const [sx, sy, sz] = SHOULDER_IN_BODY_M, c = Math.cos(body.yaw), s = Math.sin(body.yaw);
+  return [body.x + c * sx - s * sy, body.y + s * sx + c * sy, body.z + sz];
+}
+
 // arm.reach_problem: null if reachable, else the reason (same wording as the server).
 export function reachProblem(p, body, groundZ) {
   const h = p[2] - groundZ;
@@ -62,9 +69,10 @@ export function reachProblem(p, body, groundZ) {
     return `target is ${h.toFixed(2)} m above ground; hand must stay at least ` +
       `${MIN_HAND_ABOVE_GROUND_M.toFixed(2)} m above the ground`;
   }
-  const dist = Math.hypot(p[0] - body.x, p[1] - body.y);
+  const s = shoulderOdom(body);
+  const dist = Math.hypot(p[0] - s[0], p[1] - s[1], p[2] - s[2]);
   if (dist > MAX_REACH_M) {
-    return `target is ${dist.toFixed(2)} m horizontally from the body; ` +
+    return `target is ${dist.toFixed(2)} m from the arm base; ` +
       `max reach is ${MAX_REACH_M.toFixed(2)} m`;
   }
   return null;

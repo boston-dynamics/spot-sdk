@@ -26,7 +26,11 @@ ODOM = frame_helpers.ODOM_FRAME_NAME
 
 MODES = ('top_down', 'sideways')
 MIN_HAND_ABOVE_GROUND_M = 0.03   # hard floor for the hand frame origin
-MAX_REACH_M = 0.95
+# Arm reach: a sphere around the arm base (shoulder). Boston Dynamics quotes ~0.98 m
+# reach; the shoulder sits ~0.29 m ahead of and ~0.19 m above the body origin
+# (approximate). The robot's own IK has the final word: it refuses poses it can't reach.
+MAX_REACH_M = 0.98
+SHOULDER_IN_BODY_M = (0.29, 0.0, 0.19)
 CROUCH_BELOW_M = 0.3             # targets lower than this -> crouch
 CROUCH_BODY_HEIGHT_M = -0.15
 STAND_SETTLE_S = 1.5             # wait after the stand/crouch before reading the pose
@@ -110,12 +114,21 @@ def reach_problem(p_odom, odom_T_body: SE3Pose, ground_z_odom: float) -> Optiona
     if p[2] - ground_z_odom < MIN_HAND_ABOVE_GROUND_M - 1e-9:
         return (f'target is {p[2] - ground_z_odom:.2f} m above ground; hand must stay '
                 f'at least {MIN_HAND_ABOVE_GROUND_M:.2f} m above the ground')
-    # odom is gravity aligned, so horizontal distance from the body origin is hypot(dx, dy).
-    dist = math.hypot(float(p[0]) - odom_T_body.x, float(p[1]) - odom_T_body.y)
+    s = shoulder_odom(odom_T_body)
+    dist = float(np.linalg.norm(p - s))
     if dist > MAX_REACH_M:
-        return (f'target is {dist:.2f} m horizontally from the body; '
+        return (f'target is {dist:.2f} m from the arm base; '
                 f'max reach is {MAX_REACH_M:.2f} m')
     return None
+
+
+def shoulder_odom(odom_T_body: SE3Pose) -> np.ndarray:
+    """Arm base in odom (body yaw only; body pitch/roll are small while standing)."""
+    yaw = odom_T_body.rot.to_yaw()
+    sx, sy, sz = SHOULDER_IN_BODY_M
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([odom_T_body.x + c * sx - s * sy, odom_T_body.y + s * sx + c * sy,
+                     odom_T_body.z + sz])
 
 
 def classify_orientation(q: Quat, body_yaw: float, tol_deg: float = 15) -> tuple[str, float]:

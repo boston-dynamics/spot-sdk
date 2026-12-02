@@ -52,7 +52,9 @@ def test_hover_and_final_sideways():
 def test_reach_problem():
     body = SE3Pose(0, 0, 0.5, Quat())
     ground = 0.0
-    assert 'reach' in arm.reach_problem(np.array([1.2, 0, 0.5]), body, ground)
+    # Shoulder at (0.29, 0, 0.69): 1.2 m ahead at shoulder height is 0.91 m away -> fine.
+    assert arm.reach_problem(np.array([1.2, 0, 0.69]), body, ground) is None
+    assert 'reach' in arm.reach_problem(np.array([1.3, 0, 0.69]), body, ground)
     assert 'ground' in arm.reach_problem(np.array([0.75, 0, 0.01]), body, ground)
     assert arm.reach_problem(np.array([0.75, 0, 0.74]), body, ground) is None
 
@@ -76,15 +78,23 @@ def test_move_duration():
     assert arm.move_duration(1.0) == pytest.approx(4.0)
 
 
-def test_reach_is_horizontal():
+def test_reach_floor_crouched():
+    # Crouched (shoulder 0.56 m up): floor 0.9 m ahead of the body is 0.81 m from the shoulder.
     body = SE3Pose(0, 0, 0.37, Quat())
     assert arm.reach_problem(np.array([0.9, 0, 0.03]), body, 0.0) is None
+    assert 'reach' in arm.reach_problem(np.array([1.2, 0, 0.03]), body, 0.0)
 
 
 def test_reach_with_yaw_and_offset():
+    # Facing +y: shoulder at (2, 1.29, 0.69).
     body = SE3Pose(2, 1, 0.5, Quat.from_yaw(math.pi / 2))
-    assert arm.reach_problem(np.array([2, 1.9, 0.5]), body, 0.0) is None
-    assert 'reach' in arm.reach_problem(np.array([2, 2.0, 0.5]), body, 0.0)
+    assert arm.reach_problem(np.array([2, 2.25, 0.69]), body, 0.0) is None
+    assert 'reach' in arm.reach_problem(np.array([2, 2.3, 0.69]), body, 0.0)
+
+
+def test_reach_behind_is_farther():
+    body = SE3Pose(0, 0, 0.5, Quat())
+    assert 'reach' in arm.reach_problem(np.array([-0.75, 0, 0.69]), body, 0.0)
 
 
 def test_clamp_jog_norm_and_angle():

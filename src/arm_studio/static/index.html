@@ -61,10 +61,10 @@
         <label><input type="checkbox" class="scan-src" value="hand"> hand</label>
         <span id="scan-info" class="muted"></span>
       </div>
-      <div id="view-hint" class="muted">click the cloud = set target · drag = orbit</div>
+      <div id="view-hint" class="muted">click the cloud = place marker · drag arrows = move marker · drag elsewhere = orbit</div>
     </div>
     <details id="handcam">
-      <summary>Hand camera <span class="muted">(click image = set target)</span></summary>
+      <summary>Hand camera <span class="muted">(click image = place marker)</span></summary>
       <div class="handcam-body">
         <img id="handcam-img" alt="hand camera">
         <div id="handcam-msg" class="msg"></div>
@@ -87,7 +87,10 @@
     </section>
 
     <section>
-      <h2>Target <button id="btn-target-hand" class="small" title="Set the target from the current hand pose">From hand</button>
+      <h2>Target <button id="btn-target-marker" class="small" title="Show a draggable marker (at the target, or in front of the robot)">Marker</button>
+        <button id="btn-target-commit" class="small primary" title="Use the marker position as the target" hidden>Commit</button>
+        <button id="btn-target-cancel" class="small" hidden>Cancel</button>
+        <button id="btn-target-hand" class="small" title="Set the target from the current hand pose">From hand</button>
         <button id="btn-target-clear" class="small">Clear</button></h2>
       <div class="row">
         <label>x <input type="number" id="tgt-x" step="0.01"></label>

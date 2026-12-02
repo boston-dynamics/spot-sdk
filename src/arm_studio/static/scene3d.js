@@ -2,21 +2,59 @@
 // ground, Spot body box, hand axes, ghost gripper at the target, reach circle.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { MAX_REACH_M } from './orient.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { MAX_REACH_M, shoulderOdom } from './orient.js';
 
-const BODY_SIZE = [1.1, 0.5, 0.2];      // Spot body box (x, y, z) in metres
+// Simple Spot model (metres, body frame: x forward, y left, z up). Legs are bent to the
+// live foot positions with two-segment geometry; the arm is drawn shoulder -> elbow -> hand.
+const BODY_SIZE = [0.88, 0.24, 0.17];
+const HIPS = [[0.298, 0.11], [0.298, -0.11], [-0.298, 0.11], [-0.298, -0.11]];  // FL FR HL HR
+const THIGH_M = 0.32, SHIN_M = 0.37, LEG_R = 0.03;
+const SHOULDER = [0.29, 0, 0.17];
+const UPPER_ARM_M = 0.34, FOREARM_M = 0.41, HAND_BACK_M = 0.19, ARM_R = 0.03;
+const SPOT_YELLOW = 0xf6c344, SPOT_DARK = 0x2d2d2d;
+const UP = new THREE.Vector3(0, 1, 0);
 const COLOR_SPAN_M = 1.5;               // height above ground mapped blue -> red
 const DRAG_PX = 4;                      // pointer travel that counts as an orbit drag, not a click
+const DRAFT_SNAP_M = 0.01;              // marker drag snaps to 1 cm
+const DRAFT_COLOR = 0xf6ad55;           // uncommitted marker / ghost
+const OK_COLOR = 0x68d391, BAD_COLOR = 0xfc8181;
+
+// Stretch a unit-height cylinder (along its y axis) between points a and b.
+function link(mesh, a, b) {
+  const d = new THREE.Vector3().subVectors(b, a);
+  const len = d.length();
+  mesh.visible = len > 1e-4;
+  if (!mesh.visible) return;
+  mesh.position.copy(a).addScaledVector(d, 0.5);
+  mesh.scale.set(1, len, 1);
+  mesh.quaternion.setFromUnitVectors(UP, d.divideScalar(len));
+}
+
+// Middle joint of a two-segment chain from a to c (lengths l1, l2), bent towards `bend`.
+function midJoint(a, c, l1, l2, bend) {
+  const d = new THREE.Vector3().subVectors(c, a);
+  const L = Math.min(Math.max(d.length(), 1e-4), l1 + l2 - 1e-4);
+  d.normalize();
+  const cosA = Math.min(1, Math.max(-1, (l1 * l1 + L * L - l2 * l2) / (2 * l1 * L)));
+  const n = bend.clone().addScaledVector(d, -bend.dot(d));
+  if (n.lengthSq() < 1e-8) n.set(0, 0, 1).addScaledVector(d, -d.z);
+  n.normalize();
+  return a.clone().addScaledVector(d, l1 * cosA).addScaledVector(n, l1 * Math.sqrt(1 - cosA * cosA));
+}
 
 function setPose(obj, x, y, z, q) {
   obj.position.set(x, y, z);
-  if (q) obj.quaternion.set(q.x, q.y, q.z, q.w);
+  // q: an /api/state pose ({qx, qy, qz, qw}) or an orient.js quaternion ({x, y, z, w}).
+  if (q && 'qw' in q) obj.quaternion.set(q.qx, q.qy, q.qz, q.qw);
+  else if (q) obj.quaternion.set(q.x, q.y, q.z, q.w);
 }
 
 export class Scene3D {
-  constructor(container, { onPick } = {}) {
+  constructor(container, { onPick, onDraftMove } = {}) {
     this.container = container;
     this.onPick = onPick;
+    this.onDraftMove = onDraftMove;
     this.groundZ = 0;
     this.fitted = false;
 
@@ -36,6 +74,21 @@ export class Scene3D {
     this.controls.target.set(0.6, 0, 0.4);
     this.controls.update();
 
+    // Draggable marker: arrows along body forward / left / up (local space, yawed to the body).
+    this.drag = new TransformControls(this.camera, this.renderer.domElement);
+    this.drag.setSpace('local');
+    this.drag.setTranslationSnap(DRAFT_SNAP_M);
+    this.drag.setSize(1.1);
+    this.drag.addEventListener('dragging-changed', e => {
+      this.controls.enabled = !e.value;
+      if (e.value) this._gizmoDragged = true;
+    });
+    this.drag.addEventListener('objectChange', () => {
+      const q = this.draftMarker.position;
+      if (this.onDraftMove) this.onDraftMove([q.x, q.y, q.z]);
+    });
+    this.scene.add(this.drag);
+
     this._resizeObserver = new ResizeObserver(() => this._resize());
     this._resizeObserver.observe(container);
     this._resize();
@@ -43,7 +96,10 @@ export class Scene3D {
     this.raycaster = new THREE.Raycaster();
     this.raycaster.params.Points.threshold = 0.03;
     const el = this.renderer.domElement;
-    el.addEventListener('pointerdown', e => { this._down = [e.clientX, e.clientY]; });
+    el.addEventListener('pointerdown', e => {
+      this._down = [e.clientX, e.clientY];
+      this._gizmoDragged = this.drag.axis !== null;   // pressing a handle is never a pick
+    });
     el.addEventListener('click', e => this._onClick(e));
     this._tick();
   }
@@ -54,27 +110,53 @@ export class Scene3D {
     this.grid.rotateX(Math.PI / 2);
     this.scene.add(this.grid);
 
-    // Body: translucent box + a nose marker at the front.
+    // Spot: body (with a dark front face so the heading is obvious), legs, arm.
+    const yellow = new THREE.MeshLambertMaterial({ color: SPOT_YELLOW });
+    const dark = new THREE.MeshLambertMaterial({ color: SPOT_DARK });
     this.body = new THREE.Group();
-    const box = new THREE.Mesh(new THREE.BoxGeometry(...BODY_SIZE),
-      new THREE.MeshBasicMaterial({ color: 0xf6e05e, transparent: true, opacity: 0.35 }));
+    const box = new THREE.Mesh(new THREE.BoxGeometry(...BODY_SIZE), yellow);
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(box.geometry),
-      new THREE.LineBasicMaterial({ color: 0xf6e05e }));
-    const nose = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.3, 0.12),
-      new THREE.MeshBasicMaterial({ color: 0xed8936 }));
-    nose.position.set(BODY_SIZE[0] / 2, 0, 0);
-    this.body.add(box, edges, nose);
+      new THREE.LineBasicMaterial({ color: 0x1a1a1a }));
+    const face = new THREE.Mesh(new THREE.BoxGeometry(0.06, BODY_SIZE[1] * 0.9, BODY_SIZE[2] * 0.8), dark);
+    face.position.set(BODY_SIZE[0] / 2 + 0.02, 0, 0);
+    const rear = new THREE.Mesh(new THREE.BoxGeometry(0.04, BODY_SIZE[1] * 0.9, BODY_SIZE[2] * 0.8), dark);
+    rear.position.set(-BODY_SIZE[0] / 2 - 0.015, 0, 0);
+    this.body.add(box, edges, face, rear);
+    this.legs = HIPS.map(([hx, hy]) => {
+      const hip = new THREE.Vector3(hx, hy, 0);
+      const thigh = new THREE.Mesh(new THREE.CylinderGeometry(LEG_R, LEG_R * 0.8, 1, 10), yellow);
+      const shin = new THREE.Mesh(new THREE.CylinderGeometry(LEG_R * 0.7, LEG_R * 0.45, 1, 10), dark);
+      const knee = new THREE.Mesh(new THREE.SphereGeometry(LEG_R * 1.05, 10, 8), dark);
+      const foot = new THREE.Mesh(new THREE.SphereGeometry(LEG_R * 0.9, 10, 8), dark);
+      this.body.add(thigh, shin, knee, foot);
+      return { hip, thigh, shin, knee, foot };
+    });
     this.body.visible = false;
     this.scene.add(this.body);
+    this.scene.add(new THREE.DirectionalLight(0xffffff, 1.2).translateZ(5).translateX(-2));
 
-    // Reach circle on the ground around the body.
+    this.armGroup = new THREE.Group();
+    this.upperArm = new THREE.Mesh(new THREE.CylinderGeometry(ARM_R, ARM_R, 1, 10), dark);
+    this.forearm = new THREE.Mesh(new THREE.CylinderGeometry(ARM_R * 0.85, ARM_R * 0.75, 1, 10), dark);
+    this.wristLink = new THREE.Mesh(new THREE.CylinderGeometry(ARM_R * 0.7, ARM_R * 0.6, 1, 10), yellow);
+    this.elbow = new THREE.Mesh(new THREE.SphereGeometry(ARM_R * 1.2, 10, 8), yellow);
+    this.armGroup.add(this.upperArm, this.forearm, this.wristLink, this.elbow);
+    this.armGroup.visible = false;
+    this.scene.add(this.armGroup);
+
+    // Arm reach (sphere around the arm base): a ring at shoulder height (widest) and a
+    // ring on the floor; both unit circles scaled per state update.
     const pts = [];
     for (let i = 0; i < 96; i++) {
       const a = (i / 96) * Math.PI * 2;
-      pts.push(new THREE.Vector3(MAX_REACH_M * Math.cos(a), MAX_REACH_M * Math.sin(a), 0));
+      pts.push(new THREE.Vector3(Math.cos(a), Math.sin(a), 0));
     }
-    this.reach = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
-      new THREE.LineBasicMaterial({ color: 0x63b3ed, transparent: true, opacity: 0.7 }));
+    const ring = opacity => new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: 0x63b3ed, transparent: true, opacity }));
+    this.reach = new THREE.Group();
+    this.reachTop = ring(0.35);
+    this.reachFloor = ring(0.8);
+    this.reach.add(this.reachTop, this.reachFloor);
     this.reach.visible = false;
     this.scene.add(this.reach);
 
@@ -88,6 +170,12 @@ export class Scene3D {
       new THREE.MeshBasicMaterial({ color: 0xffffff }));
     this.targetMarker.visible = false;
     this.scene.add(this.targetMarker);
+
+    // Uncommitted target the user drags with the move handle.
+    this.draftMarker = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 12),
+      new THREE.MeshBasicMaterial({ color: DRAFT_COLOR, transparent: true, opacity: 0.85 }));
+    this.draftMarker.visible = false;
+    this.scene.add(this.draftMarker);
 
     // Ghost gripper at the final hand pose: box behind the hand origin, axis line along
     // gripper +x, a bar along hand z showing the jaw-opening direction.
@@ -124,11 +212,18 @@ export class Scene3D {
     this.grid.position.set(b.x, b.y, this.groundZ - 0.002);
     setPose(this.body, b.x, b.y, b.z, b);
     this.body.visible = true;
-    this.reach.position.set(b.x, b.y, this.groundZ + 0.005);
+    const sh = shoulderOdom(b);
+    this.reachTop.position.set(sh[0], sh[1], sh[2]);
+    this.reachTop.scale.setScalar(MAX_REACH_M);
+    const dz = sh[2] - this.groundZ;
+    const rFloor = Math.sqrt(Math.max(0, MAX_REACH_M * MAX_REACH_M - dz * dz));
+    this.reachFloor.position.set(sh[0], sh[1], this.groundZ + 0.005);
+    this.reachFloor.scale.setScalar(Math.max(rFloor, 1e-3));
     this.reach.visible = true;
     const h = st.hand.odom;
     setPose(this.hand, h.x, h.y, h.z, h);
     this.hand.visible = true;
+    this._updateSpot(st);
     if (!this.fitted) {
       this.fitted = true;
       const c = Math.cos(b.yaw), s = Math.sin(b.yaw);
@@ -138,6 +233,37 @@ export class Scene3D {
       this.camera.position.set(tx - 2.4 * c + 1.4 * s, ty - 2.4 * s - 1.4 * c, tz + 1.6);
       this.controls.update();
     }
+  }
+
+  _updateSpot(st) {
+    const feet = st.feet_body || [];
+    const back = new THREE.Vector3(-1, 0, 0);   // Spot's knees point backwards
+    this.legs.forEach((leg, i) => {
+      const f = feet[i];
+      const parts = [leg.thigh, leg.shin, leg.knee, leg.foot];
+      if (!f) { parts.forEach(m => { m.visible = false; }); return; }
+      const foot = new THREE.Vector3(...f);
+      const knee = midJoint(leg.hip, foot, THIGH_M, SHIN_M, back);
+      link(leg.thigh, leg.hip, knee);
+      link(leg.shin, knee, foot);
+      leg.knee.position.copy(knee);
+      leg.foot.position.copy(foot);
+      parts.forEach(m => { m.visible = true; });
+    });
+    // Arm in odom: shoulder on the body, wrist behind the hand along the gripper axis.
+    this.body.updateMatrixWorld();
+    const shoulder = new THREE.Vector3(...SHOULDER).applyMatrix4(this.body.matrixWorld);
+    const h = st.hand.odom;
+    const hand = new THREE.Vector3(h.x, h.y, h.z);
+    const axis = new THREE.Vector3(1, 0, 0).applyQuaternion(new THREE.Quaternion(h.qx, h.qy, h.qz, h.qw));
+    const wrist = hand.clone().addScaledVector(axis, -HAND_BACK_M);
+    const up = new THREE.Vector3(0, 0, 1);       // elbow bends upwards
+    const elbow = midJoint(shoulder, wrist, UPPER_ARM_M, FOREARM_M, up);
+    link(this.upperArm, shoulder, elbow);
+    link(this.forearm, elbow, wrist);
+    link(this.wristLink, wrist, hand);
+    this.elbow.position.copy(elbow);
+    this.armGroup.visible = true;
   }
 
   setPoints(arr) {
@@ -163,15 +289,28 @@ export class Scene3D {
     this.scene.add(this.points);
   }
 
-  // preview: null, or {p, q, hover, final, problem}.
+  // p: [x, y, z] odom or null; yaw: body yaw so the handle arrows point forward/left/up.
+  setDraft(p, yaw) {
+    if (!p) {
+      this.drag.detach();
+      this.draftMarker.visible = false;
+      return;
+    }
+    if (!this.drag.dragging) this.draftMarker.position.set(p[0], p[1], p[2]);
+    if (yaw != null) this.draftMarker.rotation.set(0, 0, yaw);
+    this.draftMarker.visible = true;
+    if (this.drag.object !== this.draftMarker) this.drag.attach(this.draftMarker);
+  }
+
+  // preview: null, or {p, q, hover, final, problem, draft}.
   setTarget(preview) {
     const on = !!preview;
     this.targetMarker.visible = this.ghost.visible = this.hover.visible = this.hoverLine.visible = on;
     if (!on) return;
-    const { p, q, hover, final, problem } = preview;
+    const { p, q, hover, final, problem, draft } = preview;
     this.targetMarker.position.set(p[0], p[1], p[2]);
     setPose(this.ghost, final[0], final[1], final[2], q);
-    const color = problem ? 0xfc8181 : 0x68d391;
+    const color = problem ? BAD_COLOR : (draft ? DRAFT_COLOR : OK_COLOR);
     this.ghostMat.color.set(color);
     this.ghostLineMat.color.set(color);
     this.hover.position.set(hover[0], hover[1], hover[2]);
@@ -194,6 +333,7 @@ export class Scene3D {
   }
 
   _onClick(e) {
+    if (this._gizmoDragged) return;
     if (this._down && Math.hypot(e.clientX - this._down[0], e.clientY - this._down[1]) > DRAG_PX) return;
     if (!this.points || !this.onPick) return;
     const rect = this.renderer.domElement.getBoundingClientRect();

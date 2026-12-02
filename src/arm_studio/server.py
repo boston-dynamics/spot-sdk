@@ -14,11 +14,13 @@ import json
 import logging
 import math
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from arm_studio import scan, tasks
@@ -42,6 +44,16 @@ BODY_HEIGHT_MIN, BODY_HEIGHT_MAX = -0.2, 0.2   # same range as StandReq (lower r
 
 
 # --- helpers --------------------------------------------------------------------
+
+class NoCacheStatic(StaticFiles):
+    """Static files the browser must re-check on every load, so a reload always runs the
+    current UI (a cached app.js / scene3d.js from an older version breaks the page)."""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
+
 
 def _pose(p) -> dict:
     return {'x': p.x, 'y': p.y, 'z': p.z, 'qw': p.rot.w, 'qx': p.rot.x, 'qy': p.rot.y,
@@ -179,6 +191,7 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
             'estopped': st['estopped'], 'estop_states': st['estop_states'],
             'powered_on': st['powered_on'], 'battery_pct': st['battery_pct'],
             'odom_T_body': _pose(body), 'ground_z_odom': ground,
+            'feet_body': [list(f) for f in st.get('feet_body', [])],
             'body_height': bh, 'sitting': sitting,
             'hand': {'odom': _pose(hand), 'height_m': rel.height_m, 'forward_m': rel.forward_m,
                      'left_m': rel.left_m, 'orientation': mode, 'angle_deg': angle},
@@ -445,7 +458,20 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         return _start(f'task:{name}', run, seq)
 
     if STATIC_DIR.is_dir():
-        app.mount('/', StaticFiles(directory=str(STATIC_DIR), html=True), name='static')
+        # UI files are served under a prefix that changes every server start, so the browser
+        # can never mix a cached module from an older version with new ones (that silently
+        # breaks the page). index.html itself is always revalidated and points at the prefix.
+        build = f'/ui/{int(time.time() * 1000)}'
+
+        @app.get('/', include_in_schema=False)
+        def index():
+            html = (STATIC_DIR / 'index.html').read_text()
+            html = html.replace('href="style.css"', f'href="{build}/style.css"')
+            html = html.replace('src="app.js"', f'src="{build}/app.js"')
+            return HTMLResponse(html, headers={'Cache-Control': 'no-cache'})
+
+        app.mount(build, NoCacheStatic(directory=str(STATIC_DIR)), name='ui')
+        app.mount('/', NoCacheStatic(directory=str(STATIC_DIR), html=True), name='static')
     return app
 
 

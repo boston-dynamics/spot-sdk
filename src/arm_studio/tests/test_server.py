@@ -445,7 +445,7 @@ def test_contact_rejects_other_orientation(env):
 def test_contact_rejects_unreachable_end(env):
     client, _, robot, _ = env
     hdr = take(client)
-    robot.hand = SE3Pose(0.85, 0.0, 0.6, Quat())       # sideways, pointing +x
+    robot.hand = SE3Pose(1.15, 0.0, 0.6, Quat())       # sideways, pointing +x; end 1.35 m out
     r = client.post('/api/arm/contact', json={'max_travel_m': 0.2}, headers=hdr)
     assert r.status_code == 422 and 'reach' in r.json()['detail']
     assert 'contact_along_axis' not in names(robot)
