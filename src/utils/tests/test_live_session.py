@@ -131,3 +131,20 @@ def test_shutdown_returns_lease_once():
     s.take_control()
     s.shutdown()
     assert lease.return_calls == 1
+
+
+def test_observe_mode_refreshes_lease_owner():
+    s, lease, _ = make()
+    lease.steal('bosdyn.android.spotapp')
+    s.poll_lease()
+    assert s.status()['lease_owner'] == 'bosdyn.android.spotapp'
+    assert s.mode == 'observe'
+
+
+@pytest.mark.parametrize('seq', [[1, 0], [1, 0, 3]])
+def test_sublease_of_ours_stays_in_control(seq):
+    s, lease, _ = make()
+    s.take_control()
+    lease.set_sequence(seq)
+    s.poll_lease()
+    assert s.mode == 'control' and s.banner == ''

@@ -151,9 +151,7 @@ class LiveSession:
 
     def poll_lease(self) -> None:
         with self.lock:
-            if self._mode != 'control':
-                return
-            held = self._lease
+            held = self._lease if self._mode == 'control' else None
         try:
             resources = self.lease_client.list_leases(include_full_lease_info=True)
         except Exception:  # noqa: BLE001
@@ -163,7 +161,7 @@ class LiveSession:
         owner = body.lease_owner.client_name if body is not None else ''
         with self.lock:
             self.lease_owner = owner
-            if self._mode != 'control' or self._lease is not held:
+            if held is None or self._mode != 'control' or self._lease is not held:
                 return
             if body is not None and holds_lease(held, body, self.own_client_name):
                 return

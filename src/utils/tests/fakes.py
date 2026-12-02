@@ -35,6 +35,11 @@ class FakeLeaseClient:
         """Another client (e.g. the tablet) takes the lease with a newer sequence."""
         self._set(owner, seq)
 
+    def set_sequence(self, seq):
+        """Simulate the keepalive/wallet producing a sub-lease of ours."""
+        self.proto.ClearField('sequence')
+        self.proto.sequence.extend(seq)
+
     def return_lease(self, lease, **kw):
         self.calls.append('return_lease')
         self.return_calls += 1
