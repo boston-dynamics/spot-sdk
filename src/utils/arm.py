@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import threading
 import time
 from typing import Optional
 
@@ -39,6 +40,10 @@ STAND_SETTLE_S = 1.5             # wait after the stand/crouch before reading th
 # pitched down at the floor ~1.2 m ahead of the body centre. Body-relative (flat_body).
 LOOK_DOWN_HAND_M = (0.75, 0.0, 0.25)
 LOOK_DOWN_PITCH_DEG = 60.0
+# Look-ahead view (demo "Teach box"): hand just past the body nose, camera 30 deg down, so
+# it sees a box or cabinet 0.8-2 m ahead without reaching toward it.
+LOOK_AHEAD_HAND_M = (0.55, 0.0, 0.30)
+LOOK_AHEAD_PITCH_DEG = 30.0
 
 JOG_MAX_M = 0.05
 JOG_MAX_DEG = 10.0
@@ -267,10 +272,79 @@ def move_to_target(robot, p_odom, c: Constraint, *, body_height: float,
             'hover': hover.tolist(), 'final': final.tolist(), 'body_height': bh}
 
 
+# With the hand tilted, the wrist is what runs out of reach, not the hand. Measured on the
+# robot: the arm stalled with the wrist 0.735 m from the shoulder (links allow 0.749).
+MAX_WRIST_REACH_M = 0.72
+WRIST_TO_HAND_M = 0.196
+
+
+def tilted_reach_problem(odom_T_hand: SE3Pose, odom_T_body: SE3Pose, ground_z: float) -> Optional[str]:
+    """reach_problem for a full hand pose: also checks the wrist."""
+    hand = np.array([odom_T_hand.x, odom_T_hand.y, odom_T_hand.z])
+    wrist = hand - gripper_axis(odom_T_hand.rot) * WRIST_TO_HAND_M
+    d = float(np.linalg.norm(wrist - shoulder_odom(odom_T_body)))
+    if d > MAX_WRIST_REACH_M:
+        return (f'place point is about {d - MAX_WRIST_REACH_M:.2f} m too far for the arm at this '
+                'gripper angle')
+    return reach_problem(hand, odom_T_body, ground_z)
+
+
+def held_over_pose(p_odom, held: dict, odom_T_flat_body: SE3Pose, clearance_m: float) -> SE3Pose:
+    """Hand pose that holds a grasped object upright, clearance_m above surface point p.
+
+    held: {'above_m': hand height above the surface the object stood on when grasped,
+    'fb_R_hand': hand rotation in flat_body then}. Same tilt as at the grasp = upright.
+    """
+    rot = odom_T_flat_body.rot * held['fb_R_hand']
+    return SE3Pose(float(p_odom[0]), float(p_odom[1]),
+                   float(p_odom[2]) + held['above_m'] + clearance_m, rot)
+
+
+def move_held_over(robot, p_odom, held: dict, *, body_height: float, clearance_m: float = 0.10,
+                   stop_event=None) -> dict:
+    """Carry a grasped object to just above surface point p: up first, then across, so it
+    does not hit the side of a box."""
+    cmd_client, state_client = _clients(robot)
+
+    def frames():
+        s = state_client.get_robot_state()
+        snap = s.kinematic_state.transforms_snapshot
+        fb = frame_helpers.get_a_tform_b(snap, ODOM, FLAT_BODY)
+        return s, fb, fb.transform_point(0.0, 0.0, ground_z_in_flat_body(s))[2]
+
+    _, _, ground = frames()
+    height = float(p_odom[2] - ground)
+    bh = CROUCH_BODY_HEIGHT_M if height < CROUCH_BELOW_M else body_height
+    stopped = {'ok': False, 'reason': 'stopped', 'body_height': bh}
+    if _stopped(stop_event):
+        return stopped
+    cmd_client.robot_command(stand_cmd_for(height, current_body_height=body_height))
+    if (stop_event or threading.Event()).wait(STAND_SETTLE_S):
+        return stopped
+    s, odom_T_fb, ground = frames()
+    goal = held_over_pose(p_odom, held, odom_T_fb, clearance_m)
+    odom_T_body = frame_helpers.get_a_tform_b(s.kinematic_state.transforms_snapshot, ODOM,
+                                              frame_helpers.BODY_FRAME_NAME)
+    problem = tilted_reach_problem(goal, odom_T_body, ground)
+    if problem:
+        return {'ok': False, 'reason': problem, 'body_height': bh}
+    cur = _hand_in_odom(s)
+    up = SE3Pose(cur.x, cur.y, max(cur.z, goal.z), goal.rot)
+    for pose, dist in ((up, up.z - cur.z),
+                       (goal, math.dist((up.x, up.y, up.z), (goal.x, goal.y, goal.z)))):
+        if _stopped(stop_event):
+            return stopped
+        if not move_hand(robot, pose, body_height=bh, seconds=move_duration(dist)):
+            return {'ok': False, 'reason': 'arm did not reach the pose above the place point',
+                    'body_height': bh}
+    return {'ok': True, 'reason': None, 'body_height': bh}
+
+
 def contact_along_axis(robot, *, max_travel_m: float, contact_n: float = 8.0,
                        speed_mps: float = 0.04, body_height: float = 0.0,
-                       stop_event=None) -> dict:
-    """Advance the hand along its +x axis until force contact or max travel.
+                       stop_event=None, direction=None) -> dict:
+    """Advance the hand along its +x axis (or `direction`, a unit vector in odom) until
+    force contact or max travel.
 
     On contact or the end of the trajectory the hand holds where it is. A set
     `stop_event` ends it without any further command, so STOP stays the last one.
@@ -284,7 +358,7 @@ def contact_along_axis(robot, *, max_travel_m: float, contact_n: float = 8.0,
     start = _hand_in_odom(state)
     odom_T_fb = frame_helpers.get_a_tform_b(snap, ODOM, FLAT_BODY)
     ground_odom = odom_T_fb.transform_point(0.0, 0.0, ground_z_in_flat_body(state))[2]
-    axis = gripper_axis(start.rot)
+    axis = gripper_axis(start.rot) if direction is None else np.asarray(direction, float)
     start_p = np.array([start.x, start.y, start.z])
     end_p = contact_end_point(start_p, axis, max_travel_m, ground_odom)
     travel = float(np.linalg.norm(end_p - start_p))
@@ -369,8 +443,10 @@ def set_gripper(robot, open_: bool) -> None:
     cmd_client.robot_command(cmd)
 
 
-def look_down_pose(odom_T_flat_body: SE3Pose) -> SE3Pose:
-    """Hand pose in odom for the look-down view (see LOOK_DOWN_*)."""
-    half = math.radians(LOOK_DOWN_PITCH_DEG) / 2
-    fb_T_hand = SE3Pose(*LOOK_DOWN_HAND_M, Quat(w=math.cos(half), x=0.0, y=math.sin(half), z=0.0))
+def look_down_pose(odom_T_flat_body: SE3Pose, hand_m=LOOK_DOWN_HAND_M,
+                   pitch_deg: float = LOOK_DOWN_PITCH_DEG) -> SE3Pose:
+    """Hand pose in odom for the look-down view (see LOOK_DOWN_*; LOOK_AHEAD_* for the
+    look-ahead view)."""
+    half = math.radians(pitch_deg) / 2
+    fb_T_hand = SE3Pose(*hand_m, Quat(w=math.cos(half), x=0.0, y=math.sin(half), z=0.0))
     return odom_T_flat_body * fb_T_hand

@@ -83,9 +83,13 @@ Two ways to point at the object:
   high in front of the body (0.75 m ahead, 0.25 m above the body origin) with
   its camera pitched 60 degrees down at the floor ahead, like the tablet's pick
   view, and the hand camera opens in "click = pick". Then click the object.
-- **Camera click.** Open "Cameras", choose hand, front-left or front-right (the
-  front cameras are shown upright), set "click = pick", click the object. Body
-  cameras can only pick; "click = marker" needs the hand camera's depth.
+- **Camera click.** The Cameras panel shows the hand, front-right and front-left
+  cameras side by side, live (front cameras upright; front-right comes first
+  because the front cameras are cross-eyed: front-right sees the left side).
+  Click a view to make it the active camera (outlined); clicks, Detect and Auto
+  pick use the active one. Untick "all cameras" to show only the active one.
+  Set "click = pick", click the object. Body cameras can only pick; "click =
+  marker" needs the hand camera's depth.
 - **Ghost object.** In the Object panel, "On scan" then click the top of the
   object in the scan (or "In front" for one on the floor 0.8 m ahead). Set its
   size in cm (the top stays put), drag its arrows to fit the scan, then Pick.
@@ -96,6 +100,85 @@ Two ways to point at the object:
 Pick needs Control, motors on, and standing; STOP / Space cancels. The status
 line shows `pick done` / `failed` with Spot's reason (for example
 `grasp_planning_no_solution`), and Live "holding" shows the result.
+
+## Object detection (YOLO)
+
+Runs on this machine's GPU with YOLOE-11L, an open-vocabulary model: it looks
+for whatever you type in **look for** (comma separated, e.g. `pliers, marker, cup,
+food package`; Set or Enter). This matters for objects outside the 80 COCO classes
+and for top-down views, where confidences are low (0.15-0.7 is normal), so every
+detection is listed with its confidence; **min conf** (default 0.10) sets which get
+boxes and which Auto pick may choose (dimmed ones can still be clicked).
+In the Cameras panel:
+
+- **Detect** grabs a fresh frame from the chosen camera, finds objects, and
+  freezes the view with labelled boxes. Click a box (or its "Pick ..." button) and
+  Spot grasps it, using exactly that frame. **Live** resumes the camera.
+- **Auto pick** detects, then picks the most confident object of the class in the
+  list ("any object" = the most confident of all).
+
+Detections and auto picks are written to the Log window. Expect ~20-25 ms per
+frame on an RTX 3070 (the first call loads the model, ~5 s); live detect runs at
+~10-13 fps, limited by the camera over wifi. Carpet and other textures can give
+weak false positives, so check the confidence.
+
+Install (once, into the repo `.venv`; needs an NVIDIA driver with CUDA 12):
+
+```bash
+pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
+pip install ultralytics
+```
+
+The weights (`yoloe-11l-seg.pt`, 70 MB, plus the `mobileclip_blt.ts` text
+encoder, 570 MB) download to `~/.cache/arm_studio/` on first use; ultralytics also
+pip-installs its `clip` package the first time. `detect.Detector(model=...)` takes
+any ultralytics model, e.g. `yolo11n.pt` (COCO only, the class list is ignored).
+Without these packages the rest of the app works; Detect answers 503. `--fake`
+uses a stand-in detector (a bottle and a cup in every image).
+
+## Demo: pick the cup, place at the box, come back
+
+A one-button sequence on a recorded GraphNav map (Demo card, top of the side panel).
+
+**Record the map once** (you drive with the tablet; recording only watches):
+
+```bash
+PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP status        # map on robot? tags in view?
+PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP start         # at the start, tag in view
+PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP waypoint start
+#   ...walk to ~0.8 m in front of the box, facing it...
+PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP waypoint box
+#   ...walk back to the start...
+PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP stop
+PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP download recorded_graphs/demo
+```
+
+**Teach the box once** (after Load map, gripper empty): **Teach box** GraphNavs to the
+`box` waypoint, raises the hand to look ahead (0.55 m forward, camera 30 deg down),
+detects "box" in the hand and front cameras, measures it with depth, saves it to
+`<map>/demo_box.json` relative to the `box` waypoint, and stows. Runs then use the saved
+position: with the cup in hand the hand camera is blocked. Re-teach if the box moves.
+
+**Run it:** Spot standing at the start (tag in view), cup ~1 m in front. Take control,
+**Load map** (uploads `recorded_graphs/demo`, or `--map DIR`, and localizes on the tag),
+choose **on the box** or **floor in front**, then **Run demo**:
+
+1. look down, detect "cup", grasp it (skipped if Spot is already holding something,
+   so a run that failed later can be resumed)
+2. GraphNav to waypoint `box`
+3. the taught box position; if none was taught, detect "box" in the front cameras (then
+   the hand camera), and the camera's aligned depth inside the box gives its top height,
+   centre and the face nearest Spot
+4. step (odom walk) to 0.80 m (box) / 1.05 m (floor) from the box face, so the carried
+   object stays clear of it
+5. place with the tilt the object was grasped at (so it stays upright): lift, move over
+   the point (0.15 m in from the near edge, or the floor 0.25 m in front of the box),
+   lower until contact, open, back out, stow
+6. GraphNav back to `start` (untick "walk back to start" to stay)
+
+Every step shows in the motion line and the Log; STOP / Space stops the whole run. A step
+that fails stops the run there with the reason. The pick assumes the
+object stands on the floor.
 
 ## Walking (no GraphNav)
 

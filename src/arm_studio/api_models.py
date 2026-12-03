@@ -52,11 +52,31 @@ class WalkReq(BaseModel):
 GraspMode = Optional[Literal['top_down', 'sideways']]   # None: let Spot choose
 
 
+CameraName = Literal['hand', 'frontleft', 'frontright']
+
+
 class PickPixelReq(BaseModel):
-    camera: Literal['hand', 'frontleft', 'frontright']
+    camera: CameraName
     u: float
     v: float
     mode: GraspMode = None
+    shot_id: Optional[int] = None      # pick on this exact frame (from /api/detect)
+
+
+class DetectReq(BaseModel):
+    camera: CameraName
+    live: bool = False                 # live stream: not written to the event log
+
+
+class AutoPickReq(BaseModel):
+    camera: CameraName
+    name: Optional[str] = None         # class to pick ("bottle"); None = most confident of any
+    mode: GraspMode = None
+    min_conf: float = Field(0.10, ge=0.0, le=1.0)
+
+
+class ClassesReq(BaseModel):
+    classes: str = Field(min_length=1)  # comma separated: "pliers, marker, cup"
 
 
 class PickBoxReq(BaseModel):
@@ -78,3 +98,14 @@ class CaptureReq(BaseModel):
     action: Literal['place', 'pose'] = 'place'
     notes: str = ''
     overwrite: bool = False
+
+
+class LoadMapReq(BaseModel):
+    dir: Optional[str] = None           # recorded GraphNav map folder; None = server's --map
+
+
+class DemoReq(BaseModel):
+    place: Literal['box_top', 'floor'] = 'box_top'
+    return_to_start: bool = True
+    min_conf: float = Field(0.15, ge=0.0, le=1.0)
+    grip: GraspMode = None

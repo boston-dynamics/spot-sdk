@@ -29,3 +29,25 @@ def test_busy_still_raised():
         m.start('b', lambda stop: None, seq=m.stop_seq)
     gate.set()
     assert m.wait(2)
+
+
+def test_results_are_made_json_safe():
+    import json
+
+    import numpy as np
+    from arm_studio.motion import MotionRunner
+    m = MotionRunner()
+    m.start('x', lambda stop: {'ok': True, 'contact': np.bool_(True), 'p': np.array([1.0, 2.0]),
+                               'steps': ({'f': np.float64(0.5)},)}, seq=m.stop_seq)
+    assert m.wait(2.0)
+    json.dumps(m.status)
+    assert m.status['result']['contact'] is True and m.status['state'] == 'done'
+
+
+def test_numpy_false_counts_as_failed():
+    import numpy as np
+    from arm_studio.motion import MotionRunner
+    m = MotionRunner()
+    m.start('x', lambda stop: {'ok': np.bool_(False), 'reason': 'no'}, seq=m.stop_seq)
+    assert m.wait(2.0)
+    assert m.status['state'] == 'failed'

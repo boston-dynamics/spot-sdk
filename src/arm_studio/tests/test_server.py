@@ -737,6 +737,31 @@ def test_unrotate_pixel():
     assert unrotate_pixel(0, 639, 480, True) == (639, 479)
 
 
+
+def test_shots_kept_per_camera(monkeypatch):
+    """Front cameras streaming must not expire a frozen hand-camera detection frame."""
+    from arm_studio import robot_io
+
+    class Img:
+        def get_image(self, reqs):
+            from bosdyn.api import image_pb2
+            r = image_pb2.ImageResponse()
+            r.shot.image.format = image_pb2.Image.FORMAT_JPEG
+            return [r]
+
+    class Robot:
+        def ensure_client(self, name):
+            return Img() if name == 'image' else object()
+
+    monkeypatch.setattr(robot_io.RobotIO, '_jpeg', lambda self, name, r, rotate: b'')
+    io = robot_io.RobotIO(Robot())
+    hand_id, _ = io.snapshot('hand')
+    for _ in range(robot_io.MAX_SHOTS * 3):
+        io.snapshot('frontleft')
+        io.snapshot('frontright')
+    assert io._by_id[hand_id][0] == 'hand'
+    assert sum(1 for cam, _ in io._by_id.values() if cam == 'frontleft') == robot_io.MAX_SHOTS
+
 def test_look_down(env):
     client, app, robot, _ = env
     hdr = take(client)
@@ -809,3 +834,101 @@ def test_pick_logs_stages_and_leaves_object_carriable(env):
     assert 'pick: searching for grasp' in texts and 'pick: done' in texts
     assert client.get('/api/state').json()['holding']
     assert robot.carry_state == 'carriable'
+
+
+# --- detection ------------------------------------------------------------------------
+
+@pytest.fixture
+def denv(env):
+    from arm_studio.detect import FakeDetector
+    client, app, robot, path = env
+    app.state.detector = FakeDetector()
+    return client, app, robot, path
+
+
+def test_detect_returns_boxes_and_frozen_frame(denv):
+    client, _, _, _ = denv
+    r = client.post('/api/detect', json={'camera': 'frontleft'})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert (d['width'], d['height']) == (480, 640)            # front camera shown upright
+    # Every detection is returned, with its confidence (the UI filters by its slider).
+    assert [(x['name'], x['conf']) for x in d['detections']] == [
+        ('bottle', 0.9), ('cup', 0.5), ('box', 0.3), ('marker', 0.07)]
+    img = client.get(d['image'])
+    assert img.status_code == 200 and img.headers['content-type'] == 'image/jpeg'
+    assert any(t.startswith('detect frontleft: bottle 0.90') for t in log_texts(client))
+    assert client.get('/api/shot/99999.jpg').status_code == 404
+
+
+def test_pick_pixel_with_shot_id(denv):
+    client, app, robot, _ = denv
+    hdr = take(client)
+    robot.powered_on = True
+    d = client.post('/api/detect', json={'camera': 'hand'}).json()
+    r = client.post('/api/pick/pixel', json={'camera': 'hand', 'u': 5, 'v': 6,
+                                             'shot_id': d['shot_id']}, headers=hdr)
+    assert r.status_code == 200
+    wait(app)
+    assert dict(robot.calls)['pick_in_image']['shot_id'] == d['shot_id']
+
+
+def test_auto_pick_picks_most_confident_of_class(denv):
+    client, app, robot, _ = denv
+    hdr = take(client)
+    robot.powered_on = True
+    r = client.post('/api/pick/auto', json={'camera': 'hand', 'name': 'cup'}, headers=hdr)
+    assert r.status_code == 200, r.text
+    wait(app)
+    call = dict(robot.calls)['pick_in_image']
+    # cup box in a 640x480 image: x 64..128, y 288..384 -> centre (96, 336).
+    assert (call['u'], call['v']) == pytest.approx((96, 336))
+    assert call['shot_id'] == app.state.motion.status['result']['detection']['shot_id']
+    assert names(robot)[0] == 'look_down'            # no manual steps needed
+    assert client.get('/api/state').json()['holding']
+    r = client.post('/api/pick/auto', json={'camera': 'hand', 'name': 'zebra'}, headers=hdr)
+    wait(app)
+    assert 'no zebra seen' in app.state.motion.status['result']['reason']
+    # The faint marker (0.07) is below the default 0.10 minimum.
+    r = client.post('/api/pick/auto', json={'camera': 'hand', 'name': 'marker'}, headers=hdr)
+    wait(app)
+    assert 'above 0.10' in app.state.motion.status['result']['reason']
+
+
+def test_auto_pick_needs_control(denv):
+    client, _, robot, _ = denv
+    r = client.post('/api/pick/auto', json={'camera': 'hand'})
+    assert r.status_code == 409
+    assert 'pick_in_image' not in names(robot)
+
+
+def test_detect_without_ml_packages_is_503(env, monkeypatch):
+    client, app, _, _ = env
+    from arm_studio import detect as det
+
+    class NoML(det.Detector):
+        def _load(self):
+            raise det.DetectorUnavailable('object detection needs torch + ultralytics')
+
+    app.state.detector = NoML()
+    r = client.post('/api/detect', json={'camera': 'hand'})
+    assert r.status_code == 503 and 'ultralytics' in r.json()['detail']
+
+
+def test_live_detect_is_not_logged(denv):
+    client, _, _, _ = denv
+    last = client.get('/api/state').json()['log_last']
+    for _ in range(3):
+        assert client.post('/api/detect', json={'camera': 'hand', 'live': True}).status_code == 200
+    assert log_texts(client, after=last) == []
+    client.post('/api/detect', json={'camera': 'hand'})
+    assert log_texts(client, after=last)[0].startswith('detect hand:')
+
+
+def test_detect_classes_get_and_set(denv):
+    client, _, _, _ = denv
+    assert 'cup' in client.get('/api/detect/classes').json()['classes']
+    r = client.put('/api/detect/classes', json={'classes': ' Pliers, marker,,cup , marker'})
+    assert r.status_code == 200 and r.json()['classes'] == ['pliers', 'marker', 'cup']
+    assert 'look for: pliers, marker, cup' in log_texts(client)
+    assert client.put('/api/detect/classes', json={'classes': ' , '}).status_code == 422

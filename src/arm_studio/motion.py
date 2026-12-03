@@ -12,6 +12,17 @@ import threading
 LOG = logging.getLogger(__name__)
 
 
+def plain(x):
+    """Motion results go out as JSON in /api/state: numpy scalars / arrays -> Python."""
+    if isinstance(x, dict):
+        return {k: plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [plain(v) for v in x]
+    if hasattr(x, 'tolist'):           # numpy array or scalar
+        return x.tolist()
+    return x
+
+
 class Busy(RuntimeError):
     pass
 
@@ -56,7 +67,7 @@ class MotionRunner:
     def _run(self, name, fn):
         exc = None
         try:
-            result = fn(self.stop_event)
+            result = plain(fn(self.stop_event))
             failed = result is False or (isinstance(result, dict) and result.get('ok') is False)
             state = 'stopped' if self.stop_event.is_set() else ('failed' if failed else 'done')
         except Exception as e:  # noqa: BLE001

@@ -151,3 +151,14 @@ def test_pick_gives_up_searching_and_cancels(monkeypatch):
     assert 15 <= t[0] <= 17                     # gave up at SEARCH_TIMEOUT_S, not 45 s
     assert seen[0] == 'searching_for_grasp'
     assert robot.cmd.cmds[-1].full_body_command.HasField('stop_request')
+
+
+def test_target_at_edge_of_view_is_not_a_failure():
+    """Spot re-aims by itself in this state; cancelling there killed good grasps."""
+    robot = FakeRobot([mpb.MANIP_STATE_GRASP_PLANNING_WAITING_DATA_AT_EDGE,
+                       mpb.MANIP_STATE_GRASP_SUCCEEDED])
+    res = grasp.pick_in_image(robot, image_pb2.ImageResponse(), 1, 2, None, stop_event=Instant())
+    assert res['ok']
+    req = robot.manip.requests[0].pick_object_in_image
+    assert req.walk_gaze_mode == mpb.PICK_AUTO_WALK_AND_GAZE
+    assert len(req.grasp_params.allowable_orientation) == 0

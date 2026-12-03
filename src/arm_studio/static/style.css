@@ -67,7 +67,13 @@ main { flex: 1; display: flex; min-height: 0; }
 #handcam { background: #232830; border-top: 1px solid #333; }
 #handcam summary { padding: 0.4rem 0.8rem; cursor: pointer; color: #cbd5e0; }
 .handcam-body { padding: 0 0.8rem 0.6rem; }
-#handcam-img { max-height: 36vh; max-width: 100%; cursor: crosshair; display: block; background: #0f1116; }
+.cam-grid { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: flex-start; }
+.cam-wrap img { height: 32vh; cursor: pointer; display: block; background: #0f1116; min-width: 4rem; }
+.cam-wrap.active img { cursor: crosshair; }
+.cam-grid.all .cam-wrap.active { outline: 2px solid #63b3ed; }
+.cam-grid:not(.all) .cam-wrap:not(.active) { display: none; }
+.cam-label { position: absolute; left: 0.3rem; bottom: 0.2rem; font-size: 11px; color: #e2e8f0;
+             background: rgba(0, 0, 0, 0.55); padding: 0 0.3rem; border-radius: 3px; pointer-events: none; }
 
 #side { width: 360px; border-left: 1px solid #333; background: #232830; overflow-y: auto; padding: 0.5rem 0.8rem; }
 #side section { border-bottom: 1px solid #2d3340; padding: 0.4rem 0 0.6rem; }
@@ -96,7 +102,7 @@ main { flex: 1; display: flex; min-height: 0; }
 #walk-bar .msg { margin: 0; }
 button.active { background: #b7791f; }
 .cam-row { align-items: center; gap: 0.8rem; margin-top: 0.2rem; }
-#handcam.pick #handcam-img { outline: 2px solid #ed8936; }
+#handcam.pick .cam-wrap.active { outline: 2px solid #ed8936; }
 
 #logbox { position: absolute; right: 0.5rem; bottom: 1.8rem; width: min(440px, 45%);
           background: rgba(20, 23, 29, 0.92); border: 1px solid #333; border-radius: 4px;
@@ -112,3 +118,15 @@ button.active { background: #b7791f; }
 #log-lines .ok { color: #68d391; }
 #log-lines .warn { color: #f6ad55; }
 #log-lines .error { color: #fc8181; }
+
+.det-row { margin-top: 0.3rem; }
+.cam-wrap { position: relative; display: inline-block; }
+#det-canvas { position: absolute; left: 0; top: 0; pointer-events: none; }
+#det-list { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.3rem; }
+#det-list button { background: #2d3748; }
+#det-list button.best { background: #b7791f; }
+
+.look-for { flex: 1; }
+.look-for input { flex: 1; min-width: 12rem; }
+#det-list button.below { opacity: 0.45; }
+#det-list .det-count { color: #a0aec0; font-size: 11px; align-self: center; }

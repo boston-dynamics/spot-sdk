@@ -24,9 +24,10 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from arm_studio import scan, tasks
+from arm_studio import demo, detect, scan, tasks
 from arm_studio.events import EventLog
-from arm_studio.api_models import (CaptureReq, ConstraintIn, ContactReq, GripperReq, JogReq,
+from arm_studio.api_models import (AutoPickReq, CaptureReq, ClassesReq, ConstraintIn, ContactReq,
+                                   DemoReq, DetectReq, GripperReq, JogReq, LoadMapReq,
                                    MoveReq, PickBoxReq, PickPixelReq, PixelReq, StandReq,
                                    TakeReq, WalkReq)
 from arm_studio.motion import Busy, MotionRunner, Stopped
@@ -38,9 +39,8 @@ LOG = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / 'static'
 CAMERA_NAMES = ('hand', 'frontleft', 'frontright')   # robot_io.CAMERAS keys
 TOKEN_HEADER = 'X-Control-Token'
-OVERSHOOT_M = 0.05          # place: contact travel = clearance + overshoot
-RETRACT_M = 0.15
-GRIPPER_SETTLE_S = 1.2      # wait after opening before retracting (as in spot_deliver)
+GRIPPER_SETTLE_S = demo.GRIPPER_SETTLE_S   # wait after opening before retracting
+DEFAULT_MAP_DIR = 'recorded_graphs/demo'
 SHOULDER_X_M = 0.29         # arm base ahead of the body origin (sideways auto-heading)
 NOMINAL_BODY_ABOVE_GROUND_M = 0.515   # measured: 0.515 at stand height 0, 0.364 at -0.15
 SITTING_BELOW_M = 0.30      # body origin lower than this above ground -> sitting
@@ -100,9 +100,13 @@ def body_height_from_state(st) -> tuple[float, bool]:
 
 # --- app ------------------------------------------------------------------------
 
-def create_app(session, robot, tasks_path: str) -> FastAPI:
-    """`session`: utils.live_session.LiveSession; `robot`: RobotIO or FakeRobotIO."""
+def create_app(session, robot, tasks_path: str, detector=None,
+               map_dir: str = DEFAULT_MAP_DIR) -> FastAPI:
+    """`session`: utils.live_session.LiveSession; `robot`: RobotIO or FakeRobotIO;
+    `detector`: detect.Detector (default, loads YOLO on first use) or FakeDetector."""
     app = FastAPI(title='arm_studio')
+    app.state.detector = detector or detect.Detector()
+    shot_jpegs: dict[int, bytes] = {}           # recent detection frames, by shot id
     events = EventLog()
     app.state.events = events
     motion = MotionRunner(log=events.add)
@@ -425,8 +429,73 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
     def post_pick_pixel(req: PickPixelReq, request: Request):
         _, seq = _body_ready(request)
         return _start('pick', lambda stop: robot.pick_in_image(
-            req.camera, req.u, req.v, req.mode, stop_event=stop,
+            req.camera, req.u, req.v, req.mode, shot_id=req.shot_id, stop_event=stop,
             on_state=motion.set_detail), seq)
+
+    # --- detection -------------------------------------------------------------------
+
+    def _detect(camera: str, log: bool = True) -> dict:
+        try:
+            shot_id, jpeg = robot.snapshot(camera)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'{camera} image failed: {type(e).__name__}: {e}') from e
+        img = detect.decode_jpeg(jpeg)
+        t0 = time.time()
+        try:
+            dets = app.state.detector.detect(img)
+        except detect.DetectorUnavailable as e:
+            raise HTTPException(503, str(e)) from e
+        ms = (time.time() - t0) * 1000
+        shot_jpegs[shot_id] = jpeg
+        while len(shot_jpegs) > 30:          # the last 30 detection frames (~2 s of live)
+            del shot_jpegs[next(iter(shot_jpegs))]
+        if log:
+            summary = ', '.join(f"{d['name']} {d['conf']:.2f}" for d in dets[:6]) or 'nothing'
+            events.add('info', f'detect {camera}: {summary} ({ms:.0f} ms)')
+        h, w = img.shape[:2]
+        return {'shot_id': shot_id, 'camera': camera, 'width': w, 'height': h,
+                'image': f'/api/shot/{shot_id}.jpg', 'detections': dets, 'ms': round(ms)}
+
+    @app.get('/api/detect/classes')
+    def get_classes():
+        d = app.state.detector
+        return {'classes': d.classes, 'open_vocab': bool(getattr(d, 'open_vocab', False)),
+                'model': d.model_name}
+
+    @app.put('/api/detect/classes')
+    def put_classes(req: ClassesReq):
+        try:
+            classes = app.state.detector.set_classes(req.classes)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+        events.add('info', f"look for: {', '.join(classes)}")
+        return get_classes()
+
+    @app.post('/api/detect')
+    def post_detect(req: DetectReq):
+        return _detect(req.camera, log=not req.live)
+
+    @app.get('/api/shot/{shot_id}.jpg')
+    def get_shot(shot_id: int):
+        if shot_id not in shot_jpegs:
+            raise HTTPException(404, 'shot is too old')
+        return Response(shot_jpegs[shot_id], media_type='image/jpeg',
+                        headers={'Cache-Control': 'no-store'})
+
+    @app.post('/api/pick/auto')
+    def post_pick_auto(req: AutoPickReq, request: Request):
+        """Look down (hand camera), detect, pick the most confident `name`; one retry."""
+        _, seq = _body_ready(request)
+
+        def run(stop):
+            try:
+                return demo.pick_object(
+                    robot, name=req.name, camera=req.camera, min_conf=req.min_conf, grip=req.mode,
+                    stop=stop, detect_fn=_demo_detect, body_height=_live_body_height,
+                    stage=motion.set_detail, log=events.add)
+            except demo.DemoError as e:
+                return {'ok': False, 'reason': str(e)}
+        return _start('auto_pick', run, seq)
 
     @app.post('/api/pick/box')
     def post_pick_box(req: PickBoxReq, request: Request):
@@ -530,32 +599,120 @@ def create_app(session, robot, tasks_path: str) -> FastAPI:
         c = arm.Constraint(task.constraint.mode, task.constraint.angle_deg)
 
         def run(stop):
-            steps = {'move': robot.move_to_target(p, c, body_height=bh0,
-                                                  clearance_m=task.clearance_m,
-                                                  object_offset_m=task.object_offset_m,
-                                                  stop_event=stop)}
-            if not steps['move'].get('ok'):
-                return {'ok': False, 'reason': steps['move'].get('reason'), 'steps': steps}
-            if task.action == 'pose' or stop.is_set():
-                return {'ok': not stop.is_set(), 'steps': steps}
-            # Height move just commanded (crouch or kept); live state may still lag it.
-            bh = steps['move'].get('body_height')
-            if bh is None:
-                bh = body_height_from_state(robot.state())[0]
-            steps['contact'] = robot.contact_along_axis(
-                max_travel_m=task.clearance_m + OVERSHOOT_M, contact_n=task.contact_n,
-                body_height=bh, stop_event=stop)
-            if stop.is_set():
-                return {'ok': False, 'reason': 'stopped', 'steps': steps}
-            robot.set_gripper(True)
-            if stop.wait(GRIPPER_SETTLE_S):
-                return {'ok': False, 'reason': 'stopped', 'steps': steps}
-            robot.retract(RETRACT_M, body_height=bh)
-            if stop.is_set():
-                return {'ok': False, 'reason': 'stopped', 'steps': steps}
-            robot.stow(body_height=bh)
-            return {'ok': True, 'steps': steps}
+            if task.action == 'pose':
+                steps = {'move': robot.move_to_target(p, c, body_height=bh0,
+                                                      clearance_m=task.clearance_m,
+                                                      object_offset_m=task.object_offset_m,
+                                                      stop_event=stop)}
+                ok = bool(steps['move'].get('ok')) and not stop.is_set()
+                return {'ok': ok, 'reason': None if ok else steps['move'].get('reason'),
+                        'steps': steps}
+            return demo.place_held(robot, p, c, body_height=bh0, clearance_m=task.clearance_m,
+                                   object_offset_m=task.object_offset_m,
+                                   contact_n=task.contact_n, stop=stop,
+                                   settle_s=GRIPPER_SETTLE_S,
+                                   live_body_height=_live_body_height)
         return _start(f'task:{name}', run, seq)
+
+    def _live_body_height() -> float:
+        return body_height_from_state(robot.state())[0]
+
+    # --- demo: pick the cup, GraphNav to the box, place, come back --------------------
+
+    app.state.map_dir = map_dir
+
+    def _map_status() -> dict:
+        try:
+            return robot.map_status()
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f'map status failed: {type(e).__name__}: {e}') from e
+
+    def _saved_box():
+        try:
+            return demo.load_box(app.state.map_dir)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, f'cannot read the taught box: {type(e).__name__}: {e}') from e
+
+    @app.get('/api/demo')
+    def get_demo():
+        return {'map_dir': app.state.map_dir, 'map': _map_status(), 'box': _saved_box()}
+
+    def _demo_gate(request: Request) -> tuple[dict, int]:
+        st, seq = _body_ready(request)
+        m = _map_status()
+        if not (m['loaded'] and m['localized']):
+            raise HTTPException(409, 'load the map first (Spot localizes on the tag at the start)')
+        p = demo.DemoParams()
+        missing = [w for w in (p.start_waypoint, p.box_waypoint) if w not in m['named']]
+        if missing:
+            raise HTTPException(409, f"map has no waypoint {', '.join(map(repr, missing))}")
+        d = app.state.detector
+        want = [c for c in (p.object_name, p.box_name) if c not in d.classes]
+        if want and getattr(d, 'open_vocab', False):
+            d.set_classes(list(d.classes) + want)
+            events.add('info', f"look for: added {', '.join(want)}")
+        return st, seq
+
+    @app.post('/api/demo/teach_box')
+    def post_teach_box(request: Request):
+        st, seq = _demo_gate(request)
+        if st.get('holding'):
+            raise HTTPException(409, 'empty the gripper first: Teach box uses the hand camera')
+        map_dir = app.state.map_dir
+
+        def run(stop):
+            try:
+                r = demo.teach_box(robot, demo.DemoParams(min_conf=0.10), stop=stop,
+                                   detect_fn=_demo_detect, body_height=_live_body_height,
+                                   stage=motion.set_detail, log=events.add)
+            except demo.DemoError as e:
+                return {'ok': False, 'reason': str(e)}
+            if r.get('ok'):
+                f = demo.save_box(map_dir, r['box'])
+                events.add('ok', f'teach: box saved to {f}')
+            return r
+        return _start('teach_box', run, seq)
+
+    @app.post('/api/demo/load_map')
+    def post_load_map(req: LoadMapReq, request: Request):
+        seq = _gate(request)
+        d = Path(req.dir or app.state.map_dir)
+        if not (d / 'graph').is_file():
+            raise HTTPException(422, f'no GraphNav map in {d} (expected {d}/graph)')
+        info = {}
+
+        def run(stop):
+            info.update(robot.load_map(d))
+        _sync('load_map', run, seq)
+        app.state.map_dir = str(d)
+        events.add('ok', f"map {d.name}: {info.get('waypoints')} waypoints, localized "
+                         f"({', '.join(info.get('named', []))})")
+        return {'map_dir': str(d), 'map': info}
+
+    def _demo_detect(camera: str) -> dict:
+        try:
+            return _detect(camera)
+        except HTTPException as e:
+            raise demo.DemoError(e.detail) from e
+
+    @app.post('/api/demo/run')
+    def post_demo_run(req: DemoReq, request: Request):
+        _, seq = _demo_gate(request)
+        p = demo.DemoParams(place=req.place, return_to_start=req.return_to_start,
+                            min_conf=req.min_conf, grip=req.grip)
+        saved = _saved_box()
+        events.add('info', f"demo: place {'on the box' if p.place == 'box_top' else 'on the floor'}"
+                           f"{', then back to start' if p.return_to_start else ''}"
+                           f"{'' if saved else ' (no taught box: detecting it with the front cameras)'}")
+
+        def run(stop):
+            try:
+                return demo.run(robot, p, stop=stop, detect_fn=_demo_detect,
+                                body_height=_live_body_height, stage=motion.set_detail,
+                                log=events.add, settle_s=GRIPPER_SETTLE_S, saved_box=saved)
+            except demo.DemoError as e:
+                return {'ok': False, 'reason': str(e)}
+        return _start('demo', run, seq)
 
     if STATIC_DIR.is_dir():
         # UI files are served under a prefix that changes every server start, so the browser
@@ -595,6 +752,8 @@ def main(argv=None):
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8090)
     parser.add_argument('--tasks', default='./arm_tasks.json')
+    parser.add_argument('--map', default=DEFAULT_MAP_DIR,
+                        help='recorded GraphNav map for the demo (default: %(default)s)')
     parser.add_argument('--fake', action='store_true',
                         help='no robot: fake session + synthetic floor/box world')
     args = parser.parse_args(argv)
@@ -602,6 +761,7 @@ def main(argv=None):
     if args.fake:
         from arm_studio.fake import FakeRobotIO, make_fake_session
         session, robot = make_fake_session(), FakeRobotIO(delay_s=1.0)
+        detector = detect.FakeDetector()
     else:
         if not args.hostname:
             parser.error('SPOT_IP is required unless --fake is given')
@@ -610,9 +770,10 @@ def main(argv=None):
         from utils.live_session import LiveSession
         spot = utils.connect(args.hostname, client_name='arm_studio')
         session, robot = LiveSession(spot), RobotIO(spot)
+        detector = detect.Detector()
     session.start_watch(1.0)
     import uvicorn
-    app = create_app(session, robot, args.tasks)
+    app = create_app(session, robot, args.tasks, detector=detector, map_dir=args.map)
     try:
         uvicorn.run(app, host=args.host, port=args.port)
     finally:

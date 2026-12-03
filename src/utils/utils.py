@@ -198,10 +198,13 @@ def upload_graph_from_disk(robot, graph_dir) -> dict:
     }
 
 
-def navigate_to_waypoint(robot, waypoint: str, *, timeout_sec: float = 120.0) -> None:
+def navigate_to_waypoint(robot, waypoint: str, *, timeout_sec: float = 120.0,
+                         stop_event=None) -> bool:
     """GraphNav to a waypoint (by annotation name or full id). Blocks until arrived.
 
-    Assumes a graph is already uploaded and the robot is localized.
+    Assumes a graph is already uploaded and the robot is localized. Returns True on
+    arrival, False if `stop_event` was set (no further command is sent; each
+    navigate_to lasts 1 s, so the robot stops by itself).
     """
     client: GraphNavClient = robot.ensure_client(GraphNavClient.default_service_name)
     graph = client.download_graph()
@@ -216,20 +219,29 @@ def navigate_to_waypoint(robot, waypoint: str, *, timeout_sec: float = 120.0) ->
     nav_to_cmd_id: Optional[int] = None
     end_time = time.time() + timeout_sec
     while time.time() < end_time:
+        if stop_event is not None and stop_event.is_set():
+            return False
         try:
             nav_to_cmd_id = client.navigate_to(destination, 1.0, command_id=nav_to_cmd_id)
         except ResponseError as e:
             raise RuntimeError(f'navigate_to failed: {e}') from e
-        time.sleep(0.5)
+        if stop_event is not None:
+            if stop_event.wait(0.5):
+                return False
+        else:
+            time.sleep(0.5)
         s = client.navigation_feedback(nav_to_cmd_id).status
         if s == graph_nav_pb2.NavigationFeedbackResponse.STATUS_REACHED_GOAL:
-            return
+            return True
+        if stop_event is not None and stop_event.is_set():
+            return False           # STOP overrides the command; not a GraphNav failure
         if s in (graph_nav_pb2.NavigationFeedbackResponse.STATUS_LOST,
                  graph_nav_pb2.NavigationFeedbackResponse.STATUS_STUCK,
                  graph_nav_pb2.NavigationFeedbackResponse.STATUS_NO_ROUTE,
                  graph_nav_pb2.NavigationFeedbackResponse.STATUS_NO_LOCALIZATION,
                  graph_nav_pb2.NavigationFeedbackResponse.STATUS_COMMAND_OVERRIDDEN):
-            raise RuntimeError(f'GraphNav failed with status {s}')
+            name = graph_nav_pb2.NavigationFeedbackResponse.Status.Name(s)
+            raise RuntimeError(f'GraphNav to {waypoint!r} failed: {name}')
     raise TimeoutError(f'GraphNav to {waypoint!r} did not arrive within {timeout_sec}s')
 
 

@@ -23,6 +23,7 @@ BOX_TOP = 0.74
 STOW = (0.55, 0.0, 0.45)
 READY = (0.75, 0.0, 0.75)
 CARRY = (0.65, 0.0, 0.05)      # hand in the body frame after a pick (arm_carry)
+WAYPOINTS = {'start': (-1.0, 0.0, 0.0), 'box': (0.0, 0.0, 0.0)}   # fake map: x, y, yaw
 
 
 def _box_contains(x, y) -> bool:
@@ -66,6 +67,10 @@ class FakeRobotIO:
         self.body_z = BODY_Z
         self.body_x = self.body_y = self.body_yaw = 0.0
         self.hand = SE3Pose(*STOW, Quat())
+        self.held = None
+        self.map_loaded = False
+        self.localized = False
+        self.box_points_override = None              # tests: what points_in_box returns
         self._lock = threading.Lock()
 
     # --- test helpers ----------------------------------------------------------
@@ -116,6 +121,10 @@ class FakeRobotIO:
 
     def hand_image(self) -> bytes:
         return self.camera_image('hand')
+
+    def snapshot(self, name) -> tuple[int, bytes]:
+        self._shot_id = getattr(self, '_shot_id', 0) + 1
+        return self._shot_id, self.camera_image(name)
 
     def camera_image(self, name) -> bytes:
         import cv2  # lazy
@@ -187,14 +196,15 @@ class FakeRobotIO:
         self.gripper_open = open_
         if open_:
             self.holding, self.carry_state = False, 'carriable_and_stowable'
+            self.held = None
 
     def retract(self, dz, *, body_height) -> None:
         self._rec('retract', dz=dz, body_height=body_height)
         h = self.hand
         self.hand = SE3Pose(h.x, h.y, h.z + dz, h.rot)
 
-    def look_down(self, *, body_height) -> bool:
-        self._rec('look_down', body_height=body_height)
+    def look_down(self, *, body_height, ahead: bool = False) -> bool:
+        self._rec('look_down', body_height=body_height, ahead=ahead)
         body = SE3Pose(self.body_x, self.body_y, self.body_z, Quat.from_yaw(self.body_yaw))
         self.hand = arm.look_down_pose(body)
         self.stowed = False
@@ -230,12 +240,14 @@ class FakeRobotIO:
         if self.pick_result['ok']:
             self.holding, self.gripper_open, self.stowed = True, False, False
             self.carry_state = 'carriable'        # utils.grasp overrides to carriable
+            self.held = {'above_m': 0.08, 'fb_R_hand': Quat.from_pitch(0.8)}
             body = SE3Pose(self.body_x, self.body_y, self.body_z, Quat.from_yaw(self.body_yaw))
             self.hand = body * SE3Pose(*CARRY, Quat())
         return dict(self.pick_result)
 
-    def pick_in_image(self, camera, u, v, mode, *, stop_event=None, on_state=None) -> dict:
-        self._rec('pick_in_image', camera=camera, u=u, v=v, mode=mode)
+    def pick_in_image(self, camera, u, v, mode, *, shot_id=None, stop_event=None,
+                      on_state=None) -> dict:
+        self._rec('pick_in_image', camera=camera, u=u, v=v, mode=mode, shot_id=shot_id)
         return self._picked(stop_event, on_state)
 
     def pick_ray(self, start, end, mode, *, stop_event=None, on_state=None) -> dict:
@@ -258,6 +270,67 @@ class FakeRobotIO:
         new = SE3Pose(x, y, self.body_z, Quat.from_yaw(yaw))
         self.hand = new * body_T_hand
         return {'ok': True, 'reason': None}
+
+    def move_held_over(self, p_odom, *, body_height, clearance_m, stop_event=None) -> dict:
+        self._rec('move_held_over', p_odom=np.asarray(p_odom, float), clearance_m=clearance_m)
+        st = self.state()
+        pose = arm.held_over_pose(p_odom, self.held, st['odom_T_flat_body'], clearance_m)
+        problem = arm.tilted_reach_problem(pose, st['odom_T_body'], 0.0)
+        if problem:
+            return {'ok': False, 'reason': problem}
+        self.hand, self.stowed = pose, False
+        return {'ok': True, 'reason': None, 'body_height': body_height}
+
+    def lower_held(self, *, max_travel_m, contact_n, body_height, stop_event) -> dict:
+        self._rec('lower_held', max_travel_m=max_travel_m)
+        return {'contact': True, 'travel_m': max_travel_m / 2}
+
+    def back_off(self, dist_m, *, body_height) -> bool:
+        self._rec('back_off', dist_m=dist_m)
+        return True
+
+    def points_in_box(self, camera, box, *, shot_id=None):
+        """The synthetic box (top + the face toward the origin) plus some floor."""
+        self._rec('points_in_box', camera=camera, box=box, shot_id=shot_id)
+        if self.box_points_override is not None:
+            return self.box_points_override
+        cx, cy = BOX_CENTER
+        dx, dy = BOX_SIZE[0] / 2, BOX_SIZE[1] / 2
+        top = _grid(cx - dx, cx + dx, cy - dy, cy + dy, 0.04, BOX_TOP)
+        zs, ys = np.meshgrid(np.arange(0.0, BOX_TOP, 0.04), np.arange(cy - dy, cy + dy, 0.04))
+        face = np.column_stack([np.full(zs.size, cx - dx), ys.ravel(), zs.ravel()])
+        floor = _grid(cx - dx - 0.3, cx - dx, cy - dy, cy + dy, 0.05, 0.0)
+        return np.vstack([top, face, floor])
+
+    def load_map(self, graph_dir) -> dict:
+        self._rec('load_map', graph_dir=str(graph_dir))
+        self.map_loaded = self.localized = True
+        return {'waypoints': 3, 'edges': 2, **self.map_status()}
+
+    def map_status(self) -> dict:
+        return {'loaded': self.map_loaded, 'waypoints': 3 if self.map_loaded else 0,
+                'named': sorted(WAYPOINTS) if self.map_loaded else [],
+                'localized': self.localized}
+
+    def odom_T_waypoint(self, waypoint) -> SE3Pose:
+        if not self.localized:
+            raise RuntimeError('Spot is not localized on the map — Load map at the start')
+        x, y, yaw = WAYPOINTS[waypoint]
+        return SE3Pose(x, y, 0.0, Quat.from_yaw(yaw))
+
+    def navigate_to(self, waypoint, *, stop_event=None) -> bool:
+        """Teleport to the fake waypoint (like walk_to)."""
+        self._rec('navigate_to', waypoint=waypoint)
+        if waypoint not in WAYPOINTS:
+            raise KeyError(f'Waypoint {waypoint!r} not found in uploaded graph.')
+        if stop_event is not None and stop_event.is_set():
+            return False
+        x, y, yaw = WAYPOINTS[waypoint]
+        old = SE3Pose(self.body_x, self.body_y, self.body_z, Quat.from_yaw(self.body_yaw))
+        body_T_hand = old.inverse() * self.hand
+        self.body_x, self.body_y, self.body_yaw = x, y, yaw
+        self.hand = SE3Pose(x, y, self.body_z, Quat.from_yaw(yaw)) * body_T_hand
+        return True
 
     def sit(self) -> None:
         self._rec('sit')

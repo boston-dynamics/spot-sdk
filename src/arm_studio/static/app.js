@@ -12,6 +12,7 @@ const SCAN_AUTO_MS = 2000;
 const HANDCAM_MS = 500;      // 2 Hz
 const JOG_DEG = 5;
 
+let demoMap = null;     // demo map {loaded, localized, named, waypoints} from the server
 let st = null;               // last /api/state
 const DRAFT_FWD_M = 0.7, DRAFT_H_M = 0.5;   // where "Marker" puts a new marker (body-relative)
 
@@ -316,6 +317,15 @@ function updateButtons() {
   $('btn-move').title = moveWhy || 'move to the hover pose above/before the target';
   setMsg('arm-why', armB ? `Arm disabled: ${armB}` : '');
   $('btn-take').disabled = !st;
+  $('btn-demo-map').disabled = !!ctl;
+  $('btn-demo-map').title = ctl || 'Upload the map to Spot and localize on the tag in view';
+  const demoWhy = !st ? 'no robot state' : walkBlock() ||
+    (!demoMap || !demoMap.localized ? 'Load map first' : null);
+  $('btn-demo-teach').disabled = !!demoWhy || !!(st && st.holding);
+  $('btn-demo-teach').title = demoWhy || (st && st.holding ? 'empty the gripper first'
+    : 'Gripper empty: GraphNav to the box waypoint, look at the box, measure it, save it');
+  $('btn-demo-run').disabled = !!demoWhy;
+  $('btn-demo-run').title = demoWhy || 'Pick the cup, GraphNav to the box, place, come back. STOP / Space stops it';
 }
 
 // --- log window -----------------------------------------------------------------------
@@ -581,26 +591,58 @@ $('scan-auto').addEventListener('change', e => {
   if (e.target.checked) refreshScan();
 });
 
-// --- hand camera ------------------------------------------------------------------------
+// --- cameras ---------------------------------------------------------------------------
+// Every camera is shown live (or only the active one with "all cameras" off). The active
+// camera (the select, or click a view) is the one clicks, Detect and Auto pick use; it
+// alone freezes on a detection.
 
-const img = $('handcam-img');
-let camTimer = null;
-function nextFrame() {
-  clearTimeout(camTimer);
+const panes = [...document.querySelectorAll('#cam-grid .cam-wrap')].map(el => ({
+  el, cam: el.dataset.cam, img: el.querySelector('img'), timer: null, err: false }));
+const activeCam = () => $('cam-name').value;
+const activePane = () => panes.find(p => p.cam === activeCam());
+let img = null;         // the active camera's <img> (set by camUI)
+let frozen = null;      // last /api/detect result while the view is frozen on it
+let pickedBox = null;   // detection being picked (highlighted)
+
+function paneFrame(p) {
+  clearTimeout(p.timer);
   if (!$('handcam').open) return;
-  img.src = `/api/camera/${$('cam-name').value}?t=${Date.now()}`;
+  const active = p.cam === activeCam();
+  if (active && (frozen || liveDet)) return;            // detection drives the active view
+  if (!active && !$('cam-all').checked) return;
+  p.img.src = `/api/camera/${p.cam}?t=${Date.now()}`;
 }
+function nextFrame() { panes.forEach(paneFrame); }
 let camErr = false;   // only an image error is cleared by the next good frame
-img.addEventListener('load', () => {
-  if (camErr) { setMsg('handcam-msg', ''); camErr = false; }
-  camTimer = setTimeout(nextFrame, HANDCAM_MS);
-});
-img.addEventListener('error', () => {
-  camErr = true;
-  setMsg('handcam-msg', `${$('cam-name').value} image failed`, 'err');
-  camTimer = setTimeout(nextFrame, HANDCAM_MS * 4);
+panes.forEach(p => {
+  p.img.addEventListener('load', () => {
+    p.err = false;
+    p.el.classList.remove('failed');
+    if (p.img === img) {
+      if (camErr) { setMsg('handcam-msg', ''); camErr = false; }
+      drawDetections();
+      if (frozen) return;
+    }
+    p.timer = setTimeout(() => paneFrame(p), HANDCAM_MS);
+  });
+  p.img.addEventListener('error', () => {
+    p.el.classList.add('failed');
+    if (p.img === img) { camErr = true; setMsg('handcam-msg', `${p.cam} image failed`, 'err'); }
+    p.timer = setTimeout(() => paneFrame(p), HANDCAM_MS * 4);
+  });
+  // A click on another camera makes it the active one (no pick / marker from that click).
+  p.el.addEventListener('click', e => {
+    if (p.cam === activeCam()) return;
+    e.stopPropagation();
+    $('cam-name').value = p.cam;
+    $('cam-name').dispatchEvent(new Event('change'));
+  }, true);
 });
 $('handcam').addEventListener('toggle', nextFrame);
+$('cam-all').addEventListener('change', () => {
+  $('cam-grid').classList.toggle('all', $('cam-all').checked);
+  nextFrame();
+});
 // Gripper choice for picks (two synced selects: camera row and Object panel).
 const gripMode = () => { const v = document.querySelector('.grip-mode').value; return v === 'any' ? null : v; };
 document.querySelectorAll('.grip-mode').forEach(sel => sel.addEventListener('change', () => {
@@ -610,6 +652,12 @@ document.querySelectorAll('.grip-mode').forEach(sel => sel.addEventListener('cha
 const camClick = () => document.querySelector('input[name=cam-click]:checked').value;
 function camUI() {
   const cam = $('cam-name').value;
+  const ap = activePane();
+  panes.forEach(p => p.el.classList.toggle('active', p === ap));
+  if (img !== ap.img) {
+    img = ap.img;
+    ap.el.appendChild($('det-canvas'));           // boxes overlay the active camera
+  }
   // Only the hand camera has matching depth for a 3D marker; body cameras can only pick.
   if (cam !== 'hand') document.querySelector('input[name=cam-click][value=pick]').checked = true;
   document.querySelector('input[name=cam-click][value=marker]').disabled = cam !== 'hand';
@@ -617,20 +665,30 @@ function camUI() {
   $('handcam').classList.toggle('pick', pick);
   $('cam-hint').textContent = pick ? '(click object = Spot grasps it)' : '(click image = place marker)';
 }
-$('cam-name').addEventListener('change', () => { camUI(); nextFrame(); });
+$('cam-name').addEventListener('change', () => {
+  const wasLive = liveDet;
+  goLive();
+  camUI();
+  if (wasLive) startLiveDetect();      // keep live detect on the new camera
+});
 document.querySelectorAll('input[name=cam-click]').forEach(r => r.addEventListener('change', camUI));
 camUI();
 
-img.addEventListener('click', async e => {
-  if (!img.naturalWidth) return;
+panes.forEach(p => p.img.addEventListener('click', async e => {
+  if (p.img !== img || !img.naturalWidth) return;
   const rect = img.getBoundingClientRect();
   const u = (e.clientX - rect.left) / rect.width * img.naturalWidth;
   const v = (e.clientY - rect.top) / rect.height * img.naturalHeight;
+  if (frozen) {
+    const hit = boxAt(u, v);
+    if (hit) { pickDetection(hit); return; }
+  }
   if (camClick() === 'pick') {
     const why = st ? walkBlock() : 'no robot state';
     if (why) { setMsg('handcam-msg', `Pick disabled: ${why}`, 'err'); return; }
     const camera = $('cam-name').value;
-    const r = await api('POST', '/api/pick/pixel', { camera, u, v, mode: gripMode() });
+    const r = await api('POST', '/api/pick/pixel', { camera, u, v, mode: gripMode(),
+                                                     shot_id: frozen ? frozen.shot_id : null });
     setMsg('handcam-msg', r.ok ? `picking at ${camera} (${u.toFixed(0)}, ${v.toFixed(0)})… STOP / Space cancels`
       : r.detail, r.ok ? 'ok' : 'err');
     pollState();
@@ -640,7 +698,270 @@ img.addEventListener('click', async e => {
   if (!r.ok) { setMsg('handcam-msg', r.detail, 'err'); return; }
   setMsg('handcam-msg', `marker from pixel (${u.toFixed(0)}, ${v.toFixed(0)})`, 'ok');
   setDraft(r.data.p_odom);
+}));
+
+// --- detection (YOLO on this machine) ------------------------------------------------------
+
+const BOX_COLORS = ['#68d391', '#63b3ed', '#f687b3', '#f6e05e', '#b794f4', '#4fd1c5'];
+const minConf = () => parseFloat($('det-min').value);
+const shownDets = () => (frozen ? frozen.detections.filter(d => d.conf >= minConf() || d === pickedBox) : []);
+
+function boxAt(u, v) {
+  const inside = shownDets().filter(d => u >= d.box[0] && u <= d.box[2] && v >= d.box[1] && v <= d.box[3]);
+  const area = d => (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]);
+  return inside.sort((a, b) => area(a) - area(b))[0] || null;    // smallest box under the click
+}
+
+function drawDetections() {
+  const c = $('det-canvas');
+  c.width = img.clientWidth;
+  c.height = img.clientHeight;
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, c.width, c.height);
+  if (!frozen || !img.naturalWidth) return;
+  const s = img.clientWidth / img.naturalWidth;
+  g.font = '12px ui-monospace, monospace';
+  g.lineWidth = 2;
+  shownDets().forEach((d, i) => {
+    const [x1, y1, x2, y2] = d.box.map(v => v * s);
+    const col = d === pickedBox ? '#ed8936' : BOX_COLORS[i % BOX_COLORS.length];
+    g.strokeStyle = col;
+    g.lineWidth = d === pickedBox ? 4 : 2;
+    g.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    const label = `${d.name} ${d.conf.toFixed(2)}`;
+    const w = g.measureText(label).width + 6;
+    g.fillStyle = col;
+    g.fillRect(x1, Math.max(0, y1 - 16), w, 16);
+    g.fillStyle = '#000';
+    g.fillText(label, x1 + 3, Math.max(12, y1 - 4));
+  });
+}
+
+function showDetections(res, picked, live = false) {
+  frozen = res;
+  pickedBox = picked ? (res.detections.find(d => d.box.join() === picked.box.join()) || null) : null;
+  clearTimeout(activePane().timer);
+  img.src = res.image;
+  $('btn-live').hidden = live;
+  fillClassSelect(res.detections.map(d => d.name));
+  renderDetList();
+  if (!live) {
+    setMsg('handcam-msg', `${res.detections.length} object(s) in ${res.ms} ms — click a box to pick it, Live to resume`,
+      res.detections.length ? 'ok' : '');
+  }
+}
+
+// Live detect: fetch + detect + show, back to back (the robot's frame rate is the limit).
+let liveDet = false;
+let liveRun = 0;           // bumps to end an older loop
+let liveFrames = [];       // timestamps for the fps readout
+
+function imgLoaded() {
+  return new Promise(res => {
+    if (img.complete && img.naturalWidth) { res(); return; }
+    img.addEventListener('load', res, { once: true });
+    img.addEventListener('error', res, { once: true });
+  });
+}
+
+async function liveDetectLoop(run) {
+  while (liveDet && run === liveRun && $('handcam').open) {
+    const r = await api('POST', '/api/detect', { camera: $('cam-name').value, live: true });
+    if (run !== liveRun || !liveDet) return;
+    if (!r.ok) { setMsg('handcam-msg', r.detail, 'err'); stopLiveDetect(); return; }
+    const keep = pickedBox;
+    showDetections(r.data, keep, true);
+    await imgLoaded();
+    const now = performance.now();
+    liveFrames = liveFrames.filter(t => now - t < 2000).concat(now);
+    const fps = liveFrames.length / 2;
+    setMsg('handcam-msg', `live detect ${fps.toFixed(1)} fps — ` +
+      `${r.data.detections.filter(d => d.conf >= minConf()).length} shown / ${r.data.detections.length} detected` +
+      ' — click a box to pick it', 'ok');
+  }
+}
+
+function startLiveDetect() {
+  liveDet = true;
+  liveRun += 1;
+  $('det-live').checked = true;
+  $('handcam').open = true;
+  clearTimeout(activePane().timer);
+  liveDetectLoop(liveRun);
+}
+
+function stopLiveDetect() {
+  liveDet = false;
+  liveRun += 1;
+  $('det-live').checked = false;
+}
+
+$('det-live').addEventListener('change', e => { if (e.target.checked) startLiveDetect(); else goLive(); });
+
+// Every detection with its confidence; ones under "min conf" are dimmed (still pickable).
+function renderDetList() {
+  const list = $('det-list');
+  list.innerHTML = '';
+  if (!frozen) return;
+  const n = frozen.detections.filter(d => d.conf >= minConf()).length;
+  const head = document.createElement('span');
+  head.className = 'det-count';
+  head.textContent = `${n} shown / ${frozen.detections.length} detected:`;
+  list.append(head);
+  frozen.detections.forEach(d => {
+    const b = document.createElement('button');
+    b.className = 'small' + (d === pickedBox ? ' best' : '') + (d.conf < minConf() ? ' below' : '');
+    b.textContent = `${d.name} ${d.conf.toFixed(2)}`;
+    b.title = `Pick this ${d.name}`;
+    b.addEventListener('click', () => pickDetection(d));
+    list.append(b);
+  });
+}
+
+$('det-min').addEventListener('input', () => {
+  $('det-min-val').textContent = minConf().toFixed(2);
+  drawDetections();
+  renderDetList();
 });
+
+// Auto pick class choices: the "look for" list plus anything detected.
+function fillClassSelect(extra) {
+  const sel = $('det-class'), keep = sel.value;
+  const names = new Set([...sel.options].map(o => o.value).filter(Boolean).concat(extra));
+  sel.innerHTML = '<option value="">any object</option>' +
+    [...names].sort().map(n => `<option value="${n}">${n}</option>`).join('');
+  sel.value = names.has(keep) ? keep : '';
+}
+
+async function loadClasses() {
+  const r = await api('GET', '/api/detect/classes');
+  if (r.ok) { $('det-classes').value = r.data.classes.join(', '); fillClassSelect(r.data.classes); }
+}
+async function setClasses() {
+  const r = await api('PUT', '/api/detect/classes', { classes: $('det-classes').value });
+  if (!r.ok) { setMsg('handcam-msg', r.detail, 'err'); return; }
+  $('det-classes').value = r.data.classes.join(', ');
+  $('det-class').innerHTML = '<option value="">any object</option>';
+  fillClassSelect(r.data.classes);
+  setMsg('handcam-msg', r.data.open_vocab ? `looking for: ${r.data.classes.join(', ')}`
+    : `model ${r.data.model} has fixed classes; the list is ignored`, r.data.open_vocab ? 'ok' : '');
+}
+$('btn-det-classes').addEventListener('click', setClasses);
+$('det-classes').addEventListener('keydown', e => { if (e.key === 'Enter') setClasses(); });
+loadClasses();
+
+function goLive() {
+  stopLiveDetect();
+  frozen = null;
+  pickedBox = null;
+  $('btn-live').hidden = true;
+  $('det-list').innerHTML = '';
+  drawDetections();
+  nextFrame();
+}
+
+async function pickDetection(d) {
+  const why = st ? walkBlock() : 'no robot state';
+  if (why) { setMsg('handcam-msg', `Pick disabled: ${why}`, 'err'); return; }
+  const u = (d.box[0] + d.box[2]) / 2, v = (d.box[1] + d.box[3]) / 2;
+  const r = await api('POST', '/api/pick/pixel', { camera: frozen.camera, u, v, mode: gripMode(),
+                                                   shot_id: frozen.shot_id });
+  if (r.ok) { pickedBox = d; drawDetections(); }
+  setMsg('handcam-msg', r.ok ? `picking ${d.name}… STOP / Space cancels` : r.detail, r.ok ? 'ok' : 'err');
+  pollState();
+}
+
+$('btn-detect').addEventListener('click', async () => {
+  stopLiveDetect();
+  $('handcam').open = true;
+  setMsg('handcam-msg', 'detecting…');
+  const r = await api('POST', '/api/detect', { camera: $('cam-name').value });
+  if (!r.ok) { setMsg('handcam-msg', r.detail, 'err'); return; }
+  showDetections(r.data, null);
+});
+$('btn-live').addEventListener('click', goLive);
+$('btn-auto-pick').addEventListener('click', async () => {
+  const why = st ? walkBlock() : 'no robot state';
+  if (why) { setMsg('handcam-msg', `Auto pick disabled: ${why}`, 'err'); return; }
+  $('handcam').open = true;
+  const r = await api('POST', '/api/pick/auto', { camera: $('cam-name').value,
+    name: $('det-class').value || null, mode: gripMode(), min_conf: minConf() });
+  setMsg('handcam-msg', r.ok ? 'auto pick: look down, detect, grasp… STOP / Space cancels' : r.detail,
+    r.ok ? 'ok' : 'err');
+  pollState();
+  if (!r.ok) return;
+  const m = await motionEnd();
+  setMsg('handcam-msg', m.state === 'done' ? `picked ${m.result.picked.name}`
+    : `auto pick ${m.state}: ${(m.result && m.result.reason) || ''}`, m.state === 'done' ? 'ok' : 'err');
+});
+// Resolves with the motion status once the running motion has ended.
+async function motionEnd() {
+  for (;;) {
+    await new Promise(res => setTimeout(res, 700));
+    const s = await api('GET', '/api/state');
+    if (s.ok && s.data.motion.state !== 'running') return s.data.motion;
+  }
+}
+window.addEventListener('resize', drawDetections);
+
+// --- demo: pick the cup, GraphNav to the box, place, come back ------------------------
+
+function showDemoMap(m) {
+  demoMap = m;
+  const named = m && m.named.length ? ` — waypoints: ${m.named.join(', ')}` : '';
+  setMsg('demo-map-status', !m || !m.loaded ? 'no map on the robot'
+    : `${m.waypoints} waypoints, ${m.localized ? 'localized' : 'NOT localized'}${named}`);
+  updateButtons();
+}
+function showDemoBox(b) {
+  setMsg('demo-box-status', b ? `taught: top ${b.height_m.toFixed(2)} m high (${b.taught_at})`
+    : 'not taught — runs detect the box with the front cameras');
+}
+async function loadDemo() {
+  const r = await api('GET', '/api/demo');
+  if (!r.ok) { setMsg('demo-map-status', r.detail, 'err'); return; }
+  if (!$('demo-map').value) $('demo-map').value = r.data.map_dir;
+  showDemoMap(r.data.map);
+  showDemoBox(r.data.box);
+}
+// Refresh the taught box once a teach run ends.
+let teachWatch = null;
+$('btn-demo-teach').addEventListener('click', async () => {
+  const r = await api('POST', '/api/demo/teach_box');
+  setMsg('demo-msg', r.ok ? 'teaching the box — watch the Log; STOP / Space stops it' : r.detail,
+    r.ok ? 'ok' : 'err');
+  pollState();
+  if (!r.ok) return;
+  clearInterval(teachWatch);
+  teachWatch = setInterval(async () => {
+    const s = await api('GET', '/api/state');
+    if (!s.ok || (s.data.motion && s.data.motion.state === 'running')) return;
+    clearInterval(teachWatch);
+    const m = s.data.motion || {};
+    setMsg('demo-msg', m.state === 'done' ? 'box taught' : `teach ${m.state}: ${(m.result && m.result.reason) || ''}`,
+      m.state === 'done' ? 'ok' : 'err');
+    loadDemo();
+  }, 1000);
+});
+$('btn-demo-map').addEventListener('click', async () => {
+  setMsg('demo-msg', 'uploading the map and localizing…');
+  const r = await api('POST', '/api/demo/load_map', { dir: $('demo-map').value || null });
+  if (!r.ok) { setMsg('demo-msg', r.detail, 'err'); return; }
+  setMsg('demo-msg', 'map loaded, Spot localized', 'ok');
+  showDemoMap(r.data.map);
+  loadDemo();
+});
+$('btn-demo-run').addEventListener('click', async () => {
+  const place = document.querySelector('input[name=demo-place]:checked').value;
+  const r = await api('POST', '/api/demo/run', {
+    place, return_to_start: $('demo-return').checked,
+    min_conf: Math.max(0.05, minConf()),
+  });
+  setMsg('demo-msg', r.ok ? 'demo running — watch the Log; STOP / Space stops it' : r.detail,
+    r.ok ? 'ok' : 'err');
+  pollState();
+});
+loadDemo();
 
 // --- tasks -----------------------------------------------------------------------------
 
@@ -661,3 +982,4 @@ tasksPanel = initTasks({
 
 stateLoop();
 refreshScan();
+nextFrame();       // Cameras panel starts open

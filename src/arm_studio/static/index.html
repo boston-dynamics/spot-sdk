@@ -74,15 +74,16 @@
       </div>
       <div id="view-hint" class="muted">click the cloud = place marker · drag arrows = move marker · drag elsewhere = orbit</div>
     </div>
-    <details id="handcam">
+    <details id="handcam" open>
       <summary>Cameras <span id="cam-hint" class="muted">(click image = place marker)</span></summary>
       <div class="handcam-body">
         <div class="row cam-row">
-          <select id="cam-name">
+          <select id="cam-name" title="Active camera: clicks, Detect and Auto pick use it">
             <option value="hand">hand</option>
-            <option value="frontleft">front-left</option>
             <option value="frontright">front-right</option>
+            <option value="frontleft">front-left</option>
           </select>
+          <label class="inline" title="Show every camera; click one to make it the active camera"><input type="checkbox" id="cam-all" checked> all cameras</label>
           <button id="btn-cam-look-down" class="arm small" title="Hand camera looks down at the floor ahead, ready to click = pick">Look down</button>
           <label class="inline"><input type="radio" name="cam-click" value="marker" checked> click = marker</label>
           <label class="inline"><input type="radio" name="cam-click" value="pick"> click = pick</label>
@@ -92,7 +93,28 @@
             <option value="sideways">gripper: sideways</option>
           </select>
         </div>
-        <img id="handcam-img" alt="camera">
+        <div class="row cam-row det-row">
+          <button id="btn-detect" title="Run object detection (YOLO) on a fresh frame and freeze it">Detect</button>
+          <label class="inline" title="Detect on every frame (~10 fps); click a box to pick it"><input type="checkbox" id="det-live"> live</label>
+          <select id="det-class" title="Class for Auto pick"><option value="">any object</option></select>
+          <button id="btn-auto-pick" class="primary" title="Detect, then Spot grasps the most confident object of this class">Auto pick</button>
+          <button id="btn-live" hidden title="Back to the live camera">Live</button>
+        </div>
+        <div class="row cam-row det-row">
+          <label class="inline look-for">look for
+            <input type="text" id="det-classes" placeholder="bottle, cup, pliers, marker" title="Comma-separated things to detect (open vocabulary)"></label>
+          <button id="btn-det-classes" class="small">Set</button>
+          <label class="inline">min conf <input type="range" id="det-min" min="0.05" max="0.9" step="0.01" value="0.10">
+            <span id="det-min-val" class="mono">0.10</span></label>
+        </div>
+        <!-- Front cameras are cross-eyed: front-right sees the left side, so it goes first. -->
+        <div id="cam-grid" class="cam-grid all">
+          <div class="cam-wrap" data-cam="hand"><img alt="hand camera"><span class="cam-label">hand</span></div>
+          <div class="cam-wrap" data-cam="frontright"><img alt="front-right camera"><span class="cam-label">front-right</span></div>
+          <div class="cam-wrap" data-cam="frontleft"><img alt="front-left camera"><span class="cam-label">front-left</span></div>
+          <canvas id="det-canvas"></canvas>
+        </div>
+        <div id="det-list"></div>
         <div id="handcam-msg" class="msg"></div>
       </div>
     </details>
@@ -112,6 +134,29 @@
       </div>
     </section>
 
+    <section id="demo">
+      <h2>Demo <span class="muted">pick cup → box → place → back</span></h2>
+      <div class="row">
+        <input type="text" id="demo-map" class="mono" title="Recorded GraphNav map folder" placeholder="recorded_graphs/demo">
+        <button id="btn-demo-map" title="Upload the map to Spot and localize on the tag in view (do this at the start spot)">Load map</button>
+      </div>
+      <div id="demo-map-status" class="muted"></div>
+      <div class="row">
+        <button id="btn-demo-teach" title="Gripper empty: GraphNav to the box waypoint, look at the box, measure it and save its position for the runs">Teach box</button>
+        <span id="demo-box-status" class="muted"></span>
+      </div>
+      <div class="row">
+        <label class="inline"><input type="radio" name="demo-place" value="box_top" checked> on the box</label>
+        <label class="inline"><input type="radio" name="demo-place" value="floor"> floor in front</label>
+      </div>
+      <div class="row">
+        <label class="inline"><input type="checkbox" id="demo-return" checked> walk back to start</label>
+      </div>
+      <div class="row">
+        <button id="btn-demo-run" class="primary" title="Pick the cup in front, GraphNav to the box, place, come back. STOP / Space stops it">Run demo</button>
+      </div>
+      <div id="demo-msg" class="msg"></div>
+    </section>
     <section>
       <h2>Target <button id="btn-target-marker" class="small" title="Show a draggable marker (at the target, or in front of the robot)">Marker</button>
         <button id="btn-target-commit" class="small primary" title="Use the marker position as the target" hidden>Commit</button>

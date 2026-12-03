@@ -35,10 +35,11 @@ RAY_PAST_M = 0.3                   # ...and ends this far past it
 
 DONE_OK = {mpb.MANIP_STATE_GRASP_SUCCEEDED}
 SEARCHING = {mpb.MANIP_STATE_SEARCHING_FOR_GRASP, mpb.MANIP_STATE_ATTEMPTING_RAYCASTING,
-             mpb.MANIP_STATE_UNKNOWN}
-DONE_FAIL = {mpb.MANIP_STATE_GRASP_FAILED, mpb.MANIP_STATE_GRASP_PLANNING_NO_SOLUTION,
-             mpb.MANIP_STATE_GRASP_FAILED_TO_RAYCAST_INTO_MAP,
+             mpb.MANIP_STATE_UNKNOWN,
+             # Target at the edge of the view: Spot re-aims and retargets by itself.
              mpb.MANIP_STATE_GRASP_PLANNING_WAITING_DATA_AT_EDGE}
+DONE_FAIL = {mpb.MANIP_STATE_GRASP_FAILED, mpb.MANIP_STATE_GRASP_PLANNING_NO_SOLUTION,
+             mpb.MANIP_STATE_GRASP_FAILED_TO_RAYCAST_INTO_MAP}
 
 
 def state_name(s) -> str:
@@ -128,7 +129,8 @@ def pick_in_image(robot, image_response, u: float, v: float, mode: Optional[str]
         pixel_xy=geometry_pb2.Vec2(x=float(u), y=float(v)),
         transforms_snapshot_for_camera=image_response.shot.transforms_snapshot,
         frame_name_image_sensor=image_response.shot.frame_name_image_sensor,
-        camera_model=image_response.source.pinhole)
+        camera_model=image_response.source.pinhole,
+        walk_gaze_mode=mpb.PICK_AUTO_WALK_AND_GAZE)
     add_constraint(grasp.grasp_params, mode)
     return _run(robot, mpb.ManipulationApiRequest(pick_object_in_image=grasp), stop_event,
                 timeout_s, on_state)
