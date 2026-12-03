@@ -8,7 +8,9 @@ Recording needs no lease: it only watches the robot walk. One command per call:
     PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP waypoint box  # named waypoint here
     PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP stop
     PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP download recorded_graphs/demo
+    PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP optimize      # shortcuts + anchoring
 
+`optimize` works on the map loaded on the robot (no motion); download it afterwards.
 `download` writes <dir>/graph, waypoint_snapshots/, edge_snapshots/ (the layout
 utils.upload_graph_from_disk and graphnav_viz read).
 """
@@ -76,6 +78,25 @@ def stop(robot) -> None:
     raise RuntimeError('recording did not stop within 30 s')
 
 
+def optimize(robot) -> dict:
+    """Close loops (adds shortcut edges between nearby waypoints), then optimize anchoring."""
+    from bosdyn.api.graph_nav import map_processing_pb2 as mp
+    from bosdyn.client.map_processing import MapProcessingServiceClient
+    from google.protobuf.wrappers_pb2 import BoolValue
+    client = robot.ensure_client(MapProcessingServiceClient.default_service_name)
+    topo = client.process_topology(
+        params=mp.ProcessTopologyRequest.Params(
+            do_fiducial_loop_closure=BoolValue(value=True),
+            do_odometry_loop_closure=BoolValue(value=True)),
+        modify_map_on_server=True)
+    anch = client.process_anchoring(
+        params=mp.ProcessAnchoringRequest.Params(), modify_anchoring_on_server=True,
+        stream_intermediate_results=False)
+    return {'new_edges': len(topo.new_subgraph.edges),
+            'anchoring': mp.ProcessAnchoringResponse.Status.Name(anch.status),
+            'iterations': anch.iteration}
+
+
 def download(robot, out_dir: Path) -> dict:
     _, gn = _clients(robot)
     graph = gn.download_graph()
@@ -107,6 +128,7 @@ def main(argv=None) -> int:
     w = sub.add_parser('waypoint')
     w.add_argument('name')
     sub.add_parser('stop')
+    sub.add_parser('optimize')
     d = sub.add_parser('download')
     d.add_argument('dir', type=Path)
     a = ap.parse_args(argv)
@@ -129,6 +151,8 @@ def main(argv=None) -> int:
     elif a.cmd == 'stop':
         stop(robot)
         print('recording stopped')
+    elif a.cmd == 'optimize':
+        print(optimize(robot))
     elif a.cmd == 'download':
         print(download(robot, a.dir))
     return 0

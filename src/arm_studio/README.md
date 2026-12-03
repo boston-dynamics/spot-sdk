@@ -150,6 +150,7 @@ PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP waypoint start
 PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP waypoint box
 #   ...walk back to the start...
 PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP stop
+PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP optimize      # shortcuts + anchoring
 PYTHONPATH=src python -m utils.graphnav_record $SPOT_IP download recorded_graphs/demo
 ```
 
